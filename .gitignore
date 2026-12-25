@@ -1,0 +1,19 @@
+node_modules/
+dist/
+dist-standalone/
+*.tsbuildinfo
+out/
+.next/
+next-env.d.ts
+.wrangler/
+.env
+metadata.json
+data/
+testing/
+build/
+
+# Internal planning notes (never publish)
+.planning/
+/findings.md
+/progress.md
+/task_plan.md
