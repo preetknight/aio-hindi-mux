@@ -516,6 +516,7 @@ export async function processStreams(
               index,
             })),
             onlyMerged: streamMerge.onlyMerged === true,
+            allowServerHls: ctx.userData.trusted === true,
             pinToTop: streamMerge.pinToTop === true,
             selfAudioDelivery: streamMerge.selfAudioDelivery,
             waitBudgetMs: streamMergeWaitBudgetMs,
@@ -548,6 +549,7 @@ export async function processStreams(
           streamMerge.mode === 'client' ? 'client' : 'hls',
           {
             onlyMerged: streamMerge.onlyMerged === true,
+            allowServerHls: ctx.userData.trusted === true,
             waitBudgetMs: streamMergeWaitBudgetMs,
             preserveVideoOrder: true,
             minResolution: streamMerge.minResolution,

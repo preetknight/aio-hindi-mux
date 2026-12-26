@@ -1,5 +1,4 @@
 import React from 'react';
-import { useQuery } from '@tanstack/react-query';
 import type {
   StreamMergePreset,
   UserData,
@@ -16,16 +15,12 @@ import {
 import { Switch } from '@aiostreams/ui/switch';
 import { TextInput } from '@aiostreams/ui/text-input';
 import { Tooltip } from '@aiostreams/ui/tooltip';
+import { FaRegTrashAlt } from 'react-icons/fa';
 import { FiCopy, FiEdit2, FiPlus, FiTrash2 } from 'react-icons/fi';
 import { toast } from 'sonner';
 import { useMenu } from '@/context/menu';
-import { useSession } from '@/context/session';
 import { useStatus } from '@/context/status';
 import { useUserData } from '@/context/userData';
-import { aiomuxCapacityQuery } from '@/lib/queries';
-import {
-  estimatePresetConfig,
-} from '../../../../../../core/src/utils/capacity-model';
 import {
   DrillIn,
   RowList,
@@ -33,8 +28,6 @@ import {
 } from '../../../../app/configure/pages/rows';
 import { Group } from '../../../shared/group';
 import { SettingsCard } from '../../../shared/settings-card';
-import { GuardSettingsCard } from './stream-merge/GuardSettingsCard';
-import { ServerCapacityPanel } from './stream-merge/CapacityPanel';
 import {
   rowActionsClass,
   rowControlsClass,
@@ -126,7 +119,7 @@ const BUCKET_HELP: Record<BucketKey, string> = {
   excluded:
     'Excluded overrides Required: a candidate matching any of these values is never used.',
   preferred:
-    'Preferred only adds ranking weight; it does not exclude other values, and the order inside the list does not matter.',
+    'Preferred ranks matching candidates ahead of others without excluding non-matching values. Control priority order below (first item wins).',
 };
 
 const NUMERIC_LIMITS: Record<
@@ -187,14 +180,14 @@ const HLS_PROFILE_CARDS: {
 const VIEW_TITLES: Record<string, string> = {
   resolution: 'Resolution bounds',
   'video-addons': 'Video addons',
-  'stream-types': 'Stream types',
+  'stream-types': 'Stream Type',
   'audio-addons': 'Audio addons & trusted',
   qualities: 'Quality',
   videoCodecs: 'Video codecs',
   visualTags: 'Visual tags',
   audioCodecs: 'Audio codecs',
   audioChannels: 'Audio channels',
-  hls: 'HLS playback',
+  hls: 'Playback',
 };
 
 const capitaliseLanguage = (language: string) =>
@@ -330,7 +323,8 @@ const bucketSummary = (bucket: MergeBucket | undefined) => {
   return parts.length > 0 ? parts.join(' · ') : 'Any';
 };
 
-function hlsSummary(preset: StreamMergePreset): string {
+function hlsSummary(preset: StreamMergePreset, clientOnly = false): string {
+  if (clientOnly || preset.mode === 'client') return 'Direct (Client)';
   const hls = preset.hls ?? defaultHls();
   if (hls.profile === 'default') return 'Server HLS defaults';
   if (hls.profile === 'custom') {
@@ -385,8 +379,6 @@ const bucketValues = (
 };
 
 export function StreamMergeCard() {
-  const { user } = useSession();
-  const isAdmin = user?.isAdmin === true;
   const { userData, setUserData } = useUserData();
   const { status } = useStatus();
   const { pageTab, setPage, back } = useMenu();
@@ -407,28 +399,19 @@ export function StreamMergeCard() {
 
   // The status field is optional for older servers: only an explicit `false` disables the feature.
   const available = status?.settings?.streamMerge?.available !== false;
+  const clientOnly =
+    status?.settings?.streamMerge?.clientOnly === true &&
+    userData.trusted !== true;
   const merge = userData.streamMerge ?? baseMerge();
   const presets = presetsFor(merge);
-  const capacityEnabled =
-    status?.settings?.streamMerge?.capacityEnabled === true;
   const parsedView = parseView(view);
   const activeViewPreset = parsedView
     ? presets.find((preset) => preset.id === parsedView.id)
     : undefined;
-  const {
-    data: capacity,
-    isLoading: capacityLoading,
-    isError: capacityError,
-    refetch: refetchCapacity,
-  } = useQuery(aiomuxCapacityQuery(capacityEnabled && !activeViewPreset));
   React.useEffect(() => {
     setNameDraft(null);
   }, [parsedView?.id]);
   const visibleCount = presets.filter((preset) => preset.enabled).length;
-  const capacityImpact = estimatePresetConfig(presets, {
-    bandwidthConfigured: capacity?.bandwidthConfigured === true,
-    budget: capacity?.budget,
-  });
 
   /**
    * Every handler starts from the previously saved object and only touches its
@@ -443,8 +426,14 @@ export function StreamMergeCard() {
         next.presets = [legacyPresetFrom(next)];
       }
       mutate(next);
-      // Playback is always server-side HLS; older presets are upgraded on edit.
-      for (const preset of next.presets) preset.mode = 'hls';
+      // Upgrade only legacy server mode; force client when server is client-only.
+      for (const preset of next.presets) {
+        if (clientOnly) {
+          preset.mode = 'client';
+        } else if (preset.mode !== 'hls' && preset.mode !== 'client') {
+          preset.mode = 'hls';
+        }
+      }
       syncLegacyMirror(next);
       return { ...prev, streamMerge: next };
     });
@@ -596,10 +585,23 @@ export function StreamMergeCard() {
     });
   };
 
-  const changeStreamTypes = (id: string, values: string[]) => {
+  const changeStreamTypes = (
+    id: string,
+    values: string[],
+    exactOrder = false
+  ) => {
     updatePreset(id, (preset) => {
-      if (values.length > 0) {
-        preset.streamTypes = values as NonNullable<
+      let nextValues = values;
+      if (!exactOrder) {
+        const prev = (preset.streamTypes ?? []) as string[];
+        const nextSet = new Set(values);
+        nextValues = [
+          ...prev.filter((value) => nextSet.has(value)),
+          ...values.filter((value) => !prev.includes(value)),
+        ];
+      }
+      if (nextValues.length > 0) {
+        preset.streamTypes = nextValues as NonNullable<
           StreamMergePreset['streamTypes']
         >;
       } else {
@@ -642,14 +644,24 @@ export function StreamMergeCard() {
     id: string,
     category: FilterCategoryId,
     bucket: BucketKey,
-    values: string[]
+    values: string[],
+    exactOrder = false
   ) => {
     updatePreset(id, (preset) => {
       // Keep every other category/bucket as saved; only replace the edited list.
       const filters = {
         ...(preset.filters ?? emptyFilters()),
       } as unknown as Record<FilterCategoryId, MergeBucket>;
-      filters[category] = { ...(filters[category] ?? {}), [bucket]: values };
+      let nextValues = values;
+      if (bucket === 'preferred' && !exactOrder) {
+        const prev = filters[category]?.preferred ?? [];
+        const nextSet = new Set(values);
+        nextValues = [
+          ...prev.filter((value) => nextSet.has(value)),
+          ...values.filter((value) => !prev.includes(value)),
+        ];
+      }
+      filters[category] = { ...(filters[category] ?? {}), [bucket]: nextValues };
       preset.filters = filters as unknown as StreamMergePreset['filters'];
     });
   };
@@ -707,6 +719,99 @@ export function StreamMergeCard() {
         <DrillIn back={preset.name} title={subTitle} onBack={backToEditor}>
           {parsed.sub === 'hls' && (
             <>
+              <SettingsCard
+                title="Playback mode"
+                description="Choose server-side HLS or direct client-side audioUrl pairing (requires a compatible player such as the NuvioTV PoC fork)."
+              >
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        key: 'hls' as const,
+                        label: 'HLS (Server)',
+                        description: clientOnly
+                          ? 'Disabled on this server (Direct Client mode only).'
+                          : 'Server-side follow-seek HLS VOD muxing. Works on any player.',
+                      },
+                      {
+                        key: 'client' as const,
+                        label: 'Direct (Client)',
+                        description:
+                          'Sends direct video URL + behaviorHints.audioUrl to the player with zero server video bandwidth.',
+                      },
+                    ] as const
+                  ).map((option) => {
+                    const effectiveMode = clientOnly
+                      ? 'client'
+                      : (preset.mode ?? 'hls');
+                    const active = effectiveMode === option.key;
+                    const disabled = clientOnly && option.key === 'hls';
+                    return (
+                      <button
+                        key={option.key}
+                        type="button"
+                        disabled={disabled}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (disabled) return;
+                          updatePreset(preset.id, (draft) => {
+                            draft.mode = option.key;
+                          });
+                        }}
+                        className={cn(
+                          'flex flex-col gap-1 rounded-[--radius-md] border p-3 text-left transition-colors',
+                          disabled
+                            ? 'cursor-not-allowed border-[--border] bg-gray-950/20 opacity-50'
+                            : active
+                              ? 'border-[--brand] bg-brand-500/10'
+                              : 'border-[--border] bg-gray-950/30 hover:border-[--muted]'
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'text-sm font-medium',
+                            active ? 'text-[--brand]' : 'text-white'
+                          )}
+                        >
+                          {option.label}
+                        </span>
+                        <span className="text-xs text-[--muted]">
+                          {option.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {(clientOnly || preset.mode === 'client') && (
+                  <Alert
+                    intent="info"
+                    title="Compatible player required"
+                    isClosable={false}
+                    description={
+                      <>
+                        Direct (Client) requires a player that supports{' '}
+                        <code className="text-[--muted]">
+                          behaviorHints.audioUrl
+                        </code>
+                        . Use the fork at{' '}
+                        <a
+                          href="https://github.com/CRaulD/Nuvio-DirectMux"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-medium text-[--brand] underline underline-offset-2 hover:opacity-80"
+                        >
+                          github.com/CRaulD/Nuvio-DirectMux
+                        </a>
+                        . Players without support will play only the embedded
+                        audio track.
+                      </>
+                    }
+                  />
+                )}
+              </SettingsCard>
+
+              {!clientOnly && preset.mode !== 'client' && (
+              <>
               <SettingsCard
                 title="Playback profile"
                 description="Choose how this preset serves HLS playback. Server-wide cache limits, cache location and cleanup remain controlled by the server."
@@ -866,6 +971,8 @@ export function StreamMergeCard() {
                   </div>
                 </SettingsCard>
               )}
+              </>
+              )}
             </>
           )}
 
@@ -915,36 +1022,66 @@ export function StreamMergeCard() {
             </SettingsCard>
           )}
 
-          {filterCategory && (
-            <SettingsCard
-              title={`${filterCategory.label} selection`}
-              description="Excluded overrides Required. Preferred only adds ranking weight."
-            >
-              {(['required', 'excluded', 'preferred'] as BucketKey[]).map(
-                (bucket) => (
-                  <Combobox
-                    key={bucket}
-                    label={`${BUCKET_LABELS[bucket]} ${filterCategory.singular}`}
-                    help={BUCKET_HELP[bucket]}
-                    value={bucketValues(preset, filterCategory.id, bucket)}
-                    onValueChange={(values) =>
-                      changeBucket(preset.id, filterCategory.id, bucket, values)
+          {filterCategory && (() => {
+            const preferredValues = bucketValues(
+              preset,
+              filterCategory.id,
+              'preferred'
+            );
+            return (
+              <>
+                <SettingsCard
+                  title={`${filterCategory.label} selection`}
+                  description="Excluded overrides Required. Preferred ranks matching candidates in the order below."
+                >
+                  {(['required', 'excluded', 'preferred'] as BucketKey[]).map(
+                    (bucket) => (
+                      <Combobox
+                        key={bucket}
+                        label={`${BUCKET_LABELS[bucket]} ${filterCategory.singular}`}
+                        help={BUCKET_HELP[bucket]}
+                        value={bucketValues(preset, filterCategory.id, bucket)}
+                        onValueChange={(values) =>
+                          changeBucket(
+                            preset.id,
+                            filterCategory.id,
+                            bucket,
+                            values
+                          )
+                        }
+                        options={filterCategory.values.map((value) => ({
+                          value,
+                          label: value,
+                          textValue: value,
+                        }))}
+                        multiple
+                        emptyMessage={`No ${filterCategory.singular} values available`}
+                        placeholder={`Select ${BUCKET_LABELS[
+                          bucket
+                        ].toLowerCase()} ${filterCategory.singular}...`}
+                      />
+                    )
+                  )}
+                </SettingsCard>
+
+                {preferredValues.length > 0 && (
+                  <PreferenceOrderCard
+                    label={filterCategory.label}
+                    values={preferredValues}
+                    onChange={(next) =>
+                      changeBucket(
+                        preset.id,
+                        filterCategory.id,
+                        'preferred',
+                        next,
+                        true
+                      )
                     }
-                    options={filterCategory.values.map((value) => ({
-                      value,
-                      label: value,
-                      textValue: value,
-                    }))}
-                    multiple
-                    emptyMessage={`No ${filterCategory.singular} values available`}
-                    placeholder={`Select ${BUCKET_LABELS[
-                      bucket
-                    ].toLowerCase()} ${filterCategory.singular}...`}
                   />
-                )
-              )}
-            </SettingsCard>
-          )}
+                )}
+              </>
+            );
+          })()}
 
           {parsed.sub === 'video-addons' && (
             <SettingsCard
@@ -965,26 +1102,43 @@ export function StreamMergeCard() {
             </SettingsCard>
           )}
 
-          {parsed.sub === 'stream-types' && (
-            <SettingsCard
-              title="Allowed stream types"
-              description="Only candidates with these stream types may be used by this preset. Empty means every type."
-            >
-              <Combobox
-                label="Stream types"
-                value={preset.streamTypes ?? []}
-                onValueChange={(values) => changeStreamTypes(preset.id, values)}
-                options={STREAM_TYPES.map((streamType) => ({
-                  value: streamType,
-                  label: streamType,
-                  textValue: streamType,
-                }))}
-                multiple
-                emptyMessage="No stream types available"
-                placeholder="Select stream types..."
-              />
-            </SettingsCard>
-          )}
+          {parsed.sub === 'stream-types' && (() => {
+            const streamTypeValues = preset.streamTypes ?? [];
+            return (
+              <>
+                <SettingsCard
+                  title="Allowed stream types"
+                  description="Only candidates with these stream types may be used by this preset, prioritized in the order below. Empty means every type."
+                >
+                  <Combobox
+                    label="Stream Types"
+                    value={streamTypeValues}
+                    onValueChange={(values) =>
+                      changeStreamTypes(preset.id, values)
+                    }
+                    options={STREAM_TYPES.map((streamType) => ({
+                      value: streamType,
+                      label: streamType,
+                      textValue: streamType,
+                    }))}
+                    multiple
+                    emptyMessage="No stream types available"
+                    placeholder="Select stream types..."
+                  />
+                </SettingsCard>
+
+                {streamTypeValues.length > 0 && (
+                  <PreferenceOrderCard
+                    label="Stream Types"
+                    values={streamTypeValues}
+                    onChange={(next) =>
+                      changeStreamTypes(preset.id, next, true)
+                    }
+                  />
+                )}
+              </>
+            );
+          })()}
 
           {parsed.sub === 'audio-addons' && (
             <>
@@ -1065,7 +1219,7 @@ export function StreamMergeCard() {
       },
       {
         id: 'stream-types',
-        label: 'Stream types',
+        label: 'Stream Type',
         summary:
           preset.streamTypes && preset.streamTypes.length > 0
             ? `${preset.streamTypes.length} selected`
@@ -1100,7 +1254,7 @@ export function StreamMergeCard() {
     const hlsRow: Row = {
       id: 'hls',
       label: 'Playback profile',
-      summary: hlsSummary(preset),
+      summary: hlsSummary(preset, clientOnly),
       onOpen: () => setView(subView(preset.id, 'hls')),
     };
 
@@ -1173,23 +1327,25 @@ export function StreamMergeCard() {
                   });
                 }}
               />
-              <div className="pt-2">
-                <Switch
-                  label="Include original audio track"
-                  help="Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment."
-                  side="right"
-                  value={preset.includeOriginalAudio === true}
-                  onValueChange={(next) => {
-                    updatePreset(preset.id, (draft) => {
-                      if (next) draft.includeOriginalAudio = true;
-                      else removeField(draft, 'includeOriginalAudio');
-                    });
-                  }}
-                />
-              </div>
+              {!clientOnly && preset.mode !== 'client' && (
+                <div className="pt-2">
+                  <Switch
+                    label="Include original audio track"
+                    help="Opt-in: keep a copy-compatible original-language audio track alongside the dub in the same MPEG-TS segment."
+                    side="right"
+                    value={preset.includeOriginalAudio === true}
+                    onValueChange={(next) => {
+                      updatePreset(preset.id, (draft) => {
+                        if (next) draft.includeOriginalAudio = true;
+                        else removeField(draft, 'includeOriginalAudio');
+                      });
+                    }}
+                  />
+                </div>
+              )}
             </SettingsCard>
           </Group>
-          <Group title="HLS playback">
+          <Group title="Playback">
             <RowList rows={[hlsRow]} />
           </Group>
           <Group title="Video pool">
@@ -1262,46 +1418,6 @@ export function StreamMergeCard() {
           )}
         </SettingsCard>
       </Group>
-
-      {capacityEnabled && (
-        <Group title="Server capacity">
-          {capacity ? (
-            <>
-              <ServerCapacityPanel
-                capacity={capacity}
-                impact={capacityImpact}
-                presets={presets}
-                isAdmin={isAdmin}
-              />
-              {isAdmin && <GuardSettingsCard />}
-            </>
-          ) : (
-            <SettingsCard description="Estimated from the server's real container limits.">
-              {capacityLoading ? (
-                <p className="text-sm text-[--muted]">
-                  Loading server capacity...
-                </p>
-              ) : (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-sm text-[--muted]">
-                    {capacityError
-                      ? 'Could not load server capacity right now. Your configuration can still be edited and saved.'
-                      : 'Server capacity is not available right now. The configuration can still be edited and saved.'}
-                  </p>
-                  <Button
-                    size="sm"
-                    intent="primary"
-                    rounded
-                    onClick={() => refetchCapacity()}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              )}
-            </SettingsCard>
-          )}
-        </Group>
-      )}
 
       <Group title="Presets" id="streamMerge">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -1431,5 +1547,44 @@ export function StreamMergeCard() {
 
       <ConfirmationDialog {...removeDialogProps} />
     </>
+  );
+}
+
+function PreferenceOrderCard({
+  label,
+  values,
+  onChange,
+}: {
+  label: string;
+  values: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const sortable = useSortableRows(values, onChange);
+  return (
+    <SettingsCard
+      title="Preference Order"
+      description={`Drag to reorder your preferred ${label.toLowerCase()}`}
+    >
+      <SortableList rows={sortable}>
+        {values.map((value, index) => (
+          <SortableRow
+            key={sortable.keyAt(index)}
+            id={sortable.keyAt(index)}
+          >
+            <span className="text-sm font-medium flex-1 truncate">{value}</span>
+            <div className={rowActionsClass}>
+              <IconButton
+                size="sm"
+                rounded
+                icon={<FaRegTrashAlt />}
+                intent="alert-subtle"
+                aria-label={`Remove ${value}`}
+                onClick={() => sortable.removeAt(index)}
+              />
+            </div>
+          </SortableRow>
+        ))}
+      </SortableList>
+    </SettingsCard>
   );
 }

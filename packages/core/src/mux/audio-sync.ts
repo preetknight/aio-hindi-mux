@@ -50,8 +50,6 @@ export interface DetectDubOffsetOptions {
   referenceTrackIndex?: number;
   /** Optional coarse offset center (`audioDuration - videoDuration`, seconds) for cross-file mode. */
   initialOffsetSec?: number;
-  /** Force cross-file matching against `referenceUrl` even when `audioUrl` has its own reference track. */
-  forceCrossFile?: boolean;
   durationSec: number;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -63,7 +61,7 @@ export interface DubSyncWindowResult {
   offsetSec: number;
   score: number;
   prominence: number;
-  mode: 'side' | 'mid';
+  mode: 'side' | 'mid' | 'envelope';
   sideToMidRatio: number;
 }
 
@@ -84,31 +82,107 @@ export interface DubOffsetResult {
   containerStartDeltaSec?: number;
   /** True when correlation matched against a separate `referenceUrl` file. */
   crossFile?: boolean;
-  /** Coarse offset center used in cross-file mode, when non-zero. */
-  initialOffsetSec?: number;
 }
 
 /** Cross-file matching compares two different encodes, so it needs stronger evidence. */
 export const CROSS_FILE_SYNC_MIN_CONFIDENCE = 0.35;
 
-export function hasStrictCrossFileConsensus(
+const REF_AUDIO_WINDOW_SEC = 10;
+const REF_AUDIO_MAX_LAG_SEC = 2.5;
+const REF_AUDIO_MIN_CONFIDENCE = 0.35;
+const REF_AUDIO_CONFLICT_SPREAD_SEC = 0.05;
+const REF_AUDIO_CONFLICT_MIN_SCORE = 0.35;
+const REF_AUDIO_CONFLICT_MIN_PROMINENCE = 0.05;
+const DEFAULT_REF_AUDIO_SYNC_TIMEOUT_MS = 8_000;
+
+function hasConflictingRefWindow(
+  windows: WindowCandidates[],
+  targetOffsetSec: number
+): boolean {
+  for (const w of windows) {
+    for (const c of w.candidates) {
+      if (
+        Number.isFinite(c.offsetSec) &&
+        c.score >= REF_AUDIO_CONFLICT_MIN_SCORE &&
+        c.prominence >= REF_AUDIO_CONFLICT_MIN_PROMINENCE &&
+        Math.abs(c.offsetSec - targetOffsetSec) > REF_AUDIO_CONFLICT_SPREAD_SEC
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface DetectReferenceAudioOffsetOptions {
+  /** Video release file (Release A) used as the timing reference. */
+  videoUrl: string;
+  /** Audio donor release file (Release B) containing the target dubbed track. */
+  audioUrl: string;
+  /** Relative index among the donor file's audio streams (`-map 0:a:N`). */
+  audioTrackIndex: number;
+  videoDurationSec: number;
+  audioDurationSec: number;
+  /** When true, fall back to cross-language matching (target dub vs video original) if no shared language exists. */
+  allowCrossLanguageFallback?: boolean;
+  /** Optional window duration override (seconds) for reference-audio correlation. */
+  windowSec?: number;
+  /** Optional maximum lag search override (seconds) around each center. */
+  maxLagSec?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface ReferenceAudioOffsetResult {
+  /** donorRefTime = videoRefTime + offsetSec (matches `av-sync` convention). */
+  offsetSec: number;
+  confidence: number;
+  elapsedMs: number;
+  windows: DubSyncWindowResult[];
+  agreeingWindows: number;
+  spreadSec: number;
+  videoReferenceTrackIndex: number;
+  donorReferenceTrackIndex: number;
+  referenceLanguage: string;
+  /** Difference between donor target audio and video stream start times reported by ffprobe. */
+  containerStartDeltaSec?: number;
+  /** True when matched directly across different languages (target dub vs video original). */
+  crossLanguage?: boolean;
+}
+
+export function hasStrictReferenceAudioConsensus(
   result:
     | Pick<
-        DubOffsetResult,
-        'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec' | 'initialOffsetSec'
+        ReferenceAudioOffsetResult,
+        'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec'
       >
     | null
     | undefined
 ): boolean {
   if (!result) return false;
-  const baseOffset =
-    typeof result.initialOffsetSec === 'number' &&
-    Number.isFinite(result.initialOffsetSec)
-      ? result.initialOffsetSec
-      : 0;
   return (
     Number.isFinite(result.offsetSec) &&
-    Math.abs(result.offsetSec - baseOffset) < MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE &&
+    Number.isFinite(result.confidence) &&
+    result.confidence >= REF_AUDIO_MIN_CONFIDENCE &&
+    result.agreeingWindows >= MIN_AGREEING_WINDOWS &&
+    Number.isFinite(result.spreadSec) &&
+    result.spreadSec <= MAX_CLUSTER_SPREAD_SEC + 1e-6
+  );
+}
+
+export function hasStrictCrossFileConsensus(
+  result:
+    | Pick<
+        DubOffsetResult,
+        'offsetSec' | 'confidence' | 'agreeingWindows' | 'spreadSec'
+      >
+    | null
+    | undefined
+): boolean {
+  if (!result) return false;
+  return (
+    Number.isFinite(result.offsetSec) &&
+    Math.abs(result.offsetSec) < MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE &&
     Number.isFinite(result.confidence) &&
     result.confidence >= CROSS_FILE_SYNC_MIN_CONFIDENCE &&
     result.agreeingWindows >= MIN_AGREEING_WINDOWS &&
@@ -138,13 +212,11 @@ interface StreamInfo {
   relativeAudioIndex: number;
   codec?: string;
   language?: string;
-  title?: string;
   channels?: number;
   bitrate?: number;
   startTime?: number;
   original: boolean;
   commentary: boolean;
-  visualImpaired: boolean;
   forced: boolean;
   default: boolean;
 }
@@ -305,19 +377,59 @@ function normaliseLanguage(value: string | undefined): string {
   // a missing language so one audio track is not mistaken for a duplicate dub.
   if (!v || v === 'und' || v === 'unknown') return '';
   if (/^en(?:g)?(?:[-_]|$)/.test(v) || v.startsWith('english')) return 'eng';
-  if (/^hi(?:n)?(?:[-_]|$)/.test(v) || v.startsWith('hindi')) return 'hin';
   if (/^pt(?:[-_]|$)/.test(v) || v.startsWith('por') || v.startsWith('portugu')) {
     return 'por';
   }
   if (/^es(?:p)?(?:[-_]|$)/.test(v) || v.startsWith('spanish')) return 'spa';
-  if (/^ja(?:p)?(?:[-_]|$)/.test(v) || v === 'jpn' || v.startsWith('japan')) return 'jpn';
-  if (/^ko(?:r)?(?:[-_]|$)/.test(v) || v.startsWith('korean')) return 'kor';
-  if (/^fr(?:e|a)?(?:[-_]|$)/.test(v) || v.startsWith('french')) return 'fra';
-  if (/^de(?:u)?(?:[-_]|$)/.test(v) || v === 'ger' || v.startsWith('german')) return 'deu';
   if (/^it(?:a)?(?:[-_]|$)/.test(v) || v.startsWith('italian')) return 'ita';
-  if (/^ru(?:s)?(?:[-_]|$)/.test(v) || v.startsWith('russian')) return 'rus';
-  if (/^zh(?:o)?(?:[-_]|$)/.test(v) || v === 'chi' || v.startsWith('chinese')) return 'zho';
+  if (/^fr(?:e|a)?(?:[-_]|$)/.test(v) || v.startsWith('french')) return 'fra';
+  if (/^de(?:u)?(?:[-_]|$)/.test(v) || v.startsWith('ger') || v.startsWith('german')) {
+    return 'deu';
+  }
+  if (/^ja(?:p|n)?(?:[-_]|$)/.test(v) || v.startsWith('jpn') || v.startsWith('japan')) {
+    return 'jpn';
+  }
+  if (/^ko(?:r)?(?:[-_]|$)/.test(v) || v.startsWith('korean')) return 'kor';
   return v;
+}
+
+function pickSharedReferenceStreams(
+  videoStreams: StreamInfo[],
+  donorStreams: StreamInfo[],
+  target: StreamInfo
+): { videoRef: StreamInfo; donorRef: StreamInfo; language: string } | undefined {
+  const targetLanguage = normaliseLanguage(target.language);
+  const videoCandidates = videoStreams.filter(
+    (s) => !s.commentary && !s.forced && normaliseLanguage(s.language) !== ''
+  );
+  const donorCandidates = donorStreams.filter((s) => {
+    if (s === target || s.commentary || s.forced) return false;
+    const lang = normaliseLanguage(s.language);
+    return lang !== '' && lang !== targetLanguage;
+  });
+  let best:
+    | { videoRef: StreamInfo; donorRef: StreamInfo; language: string; score: number }
+    | undefined;
+  for (const donorRef of donorCandidates) {
+    const lang = normaliseLanguage(donorRef.language);
+    for (const videoRef of videoCandidates) {
+      if (normaliseLanguage(videoRef.language) !== lang) continue;
+      let score = 0;
+      if (videoRef.original || donorRef.original) score += 100;
+      if (lang === 'eng') score += 50;
+      if (videoRef.default || donorRef.default) score += 5;
+      score += Math.min(videoRef.channels ?? 0, 8) + Math.min(donorRef.channels ?? 0, 8);
+      if (!best || score > best.score) {
+        best = { videoRef, donorRef, language: lang, score };
+      }
+    }
+  }
+  if (!best) return undefined;
+  return {
+    videoRef: best.videoRef,
+    donorRef: best.donorRef,
+    language: best.language,
+  };
 }
 
 function isOriginalCandidate(
@@ -329,6 +441,28 @@ function isOriginalCandidate(
   if (targetLanguage && lang && lang === targetLanguage) return false;
   if (targetLanguage && !lang && !stream.original) return false;
   return true;
+}
+
+function pickVideoReferenceStream(
+  streams: StreamInfo[],
+  targetLanguage: string
+): StreamInfo | undefined {
+  const candidates = streams.filter((s) => !s.commentary && !s.forced);
+  const pool = candidates.length > 0 ? candidates : streams;
+  if (pool.length === 0) return undefined;
+  return [...pool].sort((a, b) => {
+    const score = (stream: StreamInfo) => {
+      const lang = normaliseLanguage(stream.language);
+      let value = 0;
+      if (stream.original) value += 100;
+      if (targetLanguage !== 'eng' && lang === 'eng') value += 50;
+      if (lang && lang !== targetLanguage) value += 20;
+      if (stream.default) value += 5;
+      value += Math.min(stream.channels ?? 0, 8);
+      return value;
+    };
+    return score(b) - score(a);
+  })[0];
 }
 
 function pickReferenceStream(
@@ -388,25 +522,16 @@ async function probeStreams(
       continue;
     }
     if (stream.codec_type !== 'audio') continue;
-    const title = stream.tags?.title;
-    const isCommentOrAd = /\b(commentary|audio\s*desc|descriptive)\b/i.test(
-      title ?? ''
-    );
     streams.push({
       index: stream.index,
       relativeAudioIndex: relativeAudioIndex++,
       codec: stream.codec_name,
       language: stream.tags?.language,
-      title,
       channels: stream.channels,
       bitrate: stream.bit_rate ? Number(stream.bit_rate) : undefined,
       startTime: parseStartTime(stream.start_time),
       original: stream.disposition?.original === 1,
-      commentary:
-        stream.disposition?.comment === 1 ||
-        /\bcommentary\b/i.test(title ?? ''),
-      visualImpaired:
-        stream.disposition?.visual_impaired === 1 || isCommentOrAd,
+      commentary: stream.disposition?.comment === 1,
       forced: stream.disposition?.forced === 1,
       default: stream.disposition?.default === 1,
     });
@@ -624,6 +749,65 @@ function extractFeatures(signal: Float32Array): FeatureMatrix | null {
   return { data, features, frames };
 }
 
+function extractEnvelopeFeatures(signal: Float32Array): FeatureMatrix | null {
+  const frames = Math.floor((signal.length - FFT_SIZE) / HOP_SIZE) + 1;
+  if (frames < 20) return null;
+  const rawEnv = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    const base = f * HOP_SIZE;
+    let sumSq = 0;
+    for (let i = 0; i < FFT_SIZE; i++) {
+      const s = signal[base + i];
+      sumSq += s * s;
+    }
+    rawEnv[f] = Math.log(Math.sqrt(sumSq / FFT_SIZE) + 1e-5);
+  }
+  // 5-frame (50 ms) moving average captures syllable/pause rhythm across languages.
+  const env = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let sum = 0;
+    let count = 0;
+    for (let k = Math.max(0, f - 2); k <= Math.min(frames - 1, f + 2); k++) {
+      sum += rawEnv[k];
+      count++;
+    }
+    env[f] = sum / count;
+  }
+  const features = 2;
+  const data = new Float32Array(features * frames);
+  let mean = 0;
+  for (let f = 0; f < frames; f++) mean += env[f];
+  mean /= frames;
+  let varSum = 0;
+  for (let f = 0; f < frames; f++) {
+    const d = env[f] - mean;
+    varSum += d * d;
+  }
+  if (varSum / frames < 1e-12) return null;
+  const std = Math.sqrt(varSum / frames);
+  for (let f = 0; f < frames; f++) {
+    data[f] = (env[f] - mean) / std;
+  }
+  let onsetMean = 0;
+  for (let f = 1; f < frames; f++) {
+    const d = Math.max(0, env[f] - env[f - 1]);
+    data[frames + f] = d;
+    onsetMean += d;
+  }
+  onsetMean /= Math.max(1, frames - 1);
+  let onsetVar = 0;
+  for (let f = 1; f < frames; f++) {
+    const d = data[frames + f] - onsetMean;
+    onsetVar += d * d;
+  }
+  if (onsetVar / Math.max(1, frames - 1) < 1e-12) return null;
+  const onsetStd = Math.sqrt(onsetVar / Math.max(1, frames - 1));
+  for (let f = 0; f < frames; f++) {
+    data[frames + f] = (data[frames + f] - onsetMean) / onsetStd;
+  }
+  return { data, features, frames };
+}
+
 interface CorrelationResult {
   offsetSec: number;
   score: number;
@@ -632,13 +816,14 @@ interface CorrelationResult {
 
 function correlate(
   target: FeatureMatrix,
-  reference: FeatureMatrix
+  reference: FeatureMatrix,
+  maxLagSec = MAX_LAG_SEC
 ): CorrelationResult | null {
   const frames = Math.min(target.frames, reference.frames);
   if (frames < 40) return null;
   const features = Math.min(target.features, reference.features);
   const maxLag = Math.min(
-    Math.round(MAX_LAG_SEC * SAMPLE_RATE) / HOP_SIZE,
+    Math.round((maxLagSec * SAMPLE_RATE) / HOP_SIZE),
     Math.max(1, Math.floor(frames / 4))
   );
   const scores = new Float32Array(maxLag * 2 + 1);
@@ -767,7 +952,10 @@ async function analyzeWindow(
   durationSec: number,
   timeoutMs: number,
   signal: AbortSignal | undefined,
-  crossFile?: { referenceUrl: string; initialOffsetSec: number }
+  crossFile?: { referenceUrl: string; initialOffsetSec: number },
+  maxLagSec = MAX_LAG_SEC,
+  monoOnly = false,
+  includeEnvelope = false
 ): Promise<WindowCandidates> {
   const refStartSec = startSec;
   if (crossFile && startSec + crossFile.initialOffsetSec < -1e-6) {
@@ -812,6 +1000,7 @@ async function analyzeWindow(
     reference: Float32Array;
   }> = [];
   if (
+    !monoOnly &&
     sideRatio > 0.02 &&
     rms(target.side) > 1e-5 &&
     rms(reference.side) > 1e-5
@@ -825,7 +1014,7 @@ async function analyzeWindow(
     const targetFeatures = extractFeatures(mode.target);
     const referenceFeatures = extractFeatures(mode.reference);
     if (!targetFeatures || !referenceFeatures) continue;
-    const result = correlate(targetFeatures, referenceFeatures);
+    const result = correlate(targetFeatures, referenceFeatures, maxLagSec);
     if (!result) continue;
     candidates.push({
       startSec,
@@ -835,6 +1024,23 @@ async function analyzeWindow(
       mode: mode.mode,
       sideToMidRatio: sideRatio,
     });
+  }
+  if (includeEnvelope && !monoOnly) {
+    const targetEnv = extractEnvelopeFeatures(target.mid);
+    const referenceEnv = extractEnvelopeFeatures(reference.mid);
+    if (targetEnv && referenceEnv) {
+      const envResult = correlate(targetEnv, referenceEnv, maxLagSec);
+      if (envResult && envResult.prominence >= 0.04) {
+        candidates.push({
+          startSec,
+          offsetSec: baseOffsetSec + envResult.offsetSec,
+          score: envResult.score,
+          prominence: envResult.prominence,
+          mode: 'envelope',
+          sideToMidRatio: sideRatio,
+        });
+      }
+    }
   }
   return { startSec, candidates };
 }
@@ -856,7 +1062,7 @@ interface AggregatedResult {
 
 function aggregateResults(
   windows: WindowCandidates[],
-  baseOffsetSec = 0
+  maxAbsOffsetSec = MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
 ): AggregatedResult | null {
   const usable = windows
     .map((window) => ({
@@ -866,7 +1072,7 @@ function aggregateResults(
           Number.isFinite(w.offsetSec) &&
           w.score >= MIN_WINDOW_SCORE &&
           w.prominence >= MIN_WINDOW_PROMINENCE &&
-          Math.abs(w.offsetSec - baseOffsetSec) < MAX_LAG_SEC - HOP_SIZE / SAMPLE_RATE
+          Math.abs(w.offsetSec) < maxAbsOffsetSec
       ),
     }))
     .filter((window) => window.candidates.length > 0);
@@ -960,9 +1166,7 @@ export async function detectDubOffsetSec(
     (s) => s.relativeAudioIndex === options.audioTrackIndex
   );
   if (!target) return null;
-  let reference = options.forceCrossFile
-    ? undefined
-    : pickReferenceStream(probe.streams, target);
+  let reference = pickReferenceStream(probe.streams, target);
   let crossFileConfig:
     | { referenceUrl: string; initialOffsetSec: number }
     | undefined;
@@ -988,8 +1192,10 @@ export async function detectDubOffsetSec(
           : undefined;
       reference =
         explicitRef ??
-        refProbe.streams.find((s) => !s.commentary && !s.forced) ??
-        refProbe.streams[0];
+        pickVideoReferenceStream(
+          refProbe.streams,
+          normaliseLanguage(target.language)
+        );
       if (reference) {
         const initialOffsetSec =
           typeof options.initialOffsetSec === 'number' &&
@@ -1085,14 +1291,13 @@ export async function detectDubOffsetSec(
     INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f),
     WINDOW_CONCURRENCY
   );
-  const baseOffsetSec = crossFileConfig?.initialOffsetSec ?? 0;
-  let aggregated = aggregateResults(windows, baseOffsetSec);
+  let aggregated = aggregateResults(windows);
   if (!aggregated && remainingMs() > 700 && !options.signal?.aborted) {
     await runRound(
       EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f),
       WINDOW_CONCURRENCY
     );
-    aggregated = aggregateResults(windows, baseOffsetSec);
+    aggregated = aggregateResults(windows);
   }
   if (options.signal?.aborted) return null;
   if (
@@ -1101,7 +1306,6 @@ export async function detectDubOffsetSec(
     !hasStrictCrossFileConsensus({
       ...aggregated,
       agreeingWindows: aggregated.agreeing,
-      initialOffsetSec: crossFileConfig.initialOffsetSec,
     })
   ) {
     aggregated = null;
@@ -1161,527 +1365,293 @@ export async function detectDubOffsetSec(
     ...(target.language ? { targetLanguage: target.language } : {}),
     ...(reference.language ? { referenceLanguage: reference.language } : {}),
     ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
-    ...(crossFileConfig
-      ? { crossFile: true, initialOffsetSec: crossFileConfig.initialOffsetSec }
-      : {}),
+    ...(crossFileConfig ? { crossFile: true } : {}),
   };
 }
 
-export interface DetectCrossFileAudioOffsetOptions {
-  videoUrl: string;
-  videoDurationSec: number;
-  audioUrl: string;
-  audioDurationSec: number;
-  /** Relative audio track index of the selected target language in `audioUrl`. */
-  audioTrackIndex: number;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}
-
-export interface CrossFileAudioOffsetResult {
-  /** Constant timeline offset (`audioTime = videoTime + offsetSec`) between donor and video. */
-  offsetSec: number;
-  confidence: number;
-  elapsedMs: number;
-  /** True when correlation matched a different reference track on the donor (caller adds internal dub offset). */
-  matchedReferenceTrack: boolean;
-  /** True when early and late checkpoints both matched strongly at conflicting offsets (mid-stream cut). */
-  incompatibleCut?: boolean;
-  videoTrackIndex: number;
-  donorTrackIndex: number;
-  language?: string;
-}
-
-const CROSS_ENV_SR = 8_000;
-const CROSS_ENV_HOP = 80; // 10 ms => 100 Hz envelope
-const CROSS_ENV_FPS = CROSS_ENV_SR / CROSS_ENV_HOP;
-const CROSS_ENV_CLIP_SEC = 10;
-const CROSS_ENV_MIN_STD = 0.35;
-const CROSS_ENV_MIN_SCORE = 0.65;
-const CROSS_ENV_MIN_PROMINENCE = 0.15;
-const CROSS_ENV_GUARD_FRAMES = 35; // 350 ms around peak
-const CROSS_ENV_MAX_AGREE_SPREAD_SEC = 0.15;
-const CROSS_ENV_CUT_CONFLICT_SEC = 0.5;
-const CROSS_ENV_MIN_APPLY_SEC = 0.15;
-const CROSS_ENV_WINDOW_TIMEOUT_MS = 10_000;
-
-function pickMatchingAudioTracks(
-  videoStreams: StreamInfo[],
-  donorStreams: StreamInfo[],
-  audioTrackIndex: number
-): {
-  videoTrack: StreamInfo;
-  donorTrack: StreamInfo;
-  language: string;
-  matchedReferenceTrack: boolean;
-} | null {
-  const usable = (list: StreamInfo[]) =>
-    list.filter((s) => !s.commentary && !s.forced && !s.visualImpaired);
-  const rank = (list: StreamInfo[]) =>
-    [...list].sort((a, b) => {
-      const score = (s: StreamInfo) =>
-        (s.original ? 100 : 0) +
-        (s.default ? 20 : 0) +
-        Math.min(s.channels ?? 0, 8) -
-        s.relativeAudioIndex * 0.1;
-      return score(b) - score(a);
-    });
-  const vList = rank(usable(videoStreams));
-  const dList = rank(usable(donorStreams));
-  if (vList.length === 0 || dList.length === 0) return null;
-
-  for (const vTrack of vList) {
-    const vLang = normaliseLanguage(vTrack.language);
-    if (!vLang) continue;
-    const match = dList.find((d) => normaliseLanguage(d.language) === vLang);
-    if (match) {
-      return {
-        videoTrack: vTrack,
-        donorTrack: match,
-        language: vLang,
-        matchedReferenceTrack: match.relativeAudioIndex !== audioTrackIndex,
-      };
-    }
-  }
-  // Fallback when video audio track is untagged (`und`) and donor has an explicit
-  // English/original track distinct from the dubbed target track.
-  const vPrimary = vList[0];
-  if (!normaliseLanguage(vPrimary.language)) {
-    const dOriginal = dList.find(
-      (d) =>
-        d.relativeAudioIndex !== audioTrackIndex &&
-        (d.original || normaliseLanguage(d.language) === 'eng')
-    );
-    if (dOriginal) {
-      return {
-        videoTrack: vPrimary,
-        donorTrack: dOriginal,
-        language: normaliseLanguage(dOriginal.language) || 'und',
-        matchedReferenceTrack: true,
-      };
-    }
-  }
-  return null;
-}
-
-function buildCrossAudioSearchWindows(
-  refTime: number,
-  expectedOffset: number,
-  donorDur: number,
-  clipSec: number
-): Array<{ startSec: number; durationSec: number }> {
-  const clamp = (minOff: number, maxOff: number) => {
-    const startSec = Math.max(0, refTime + minOff);
-    const endSec = Math.min(donorDur, refTime + maxOff + clipSec + 0.5);
-    const durationSec = endSec - startSec;
-    return durationSec >= clipSec + 1.5 ? { startSec, durationSec } : null;
-  };
-  if (Math.abs(expectedOffset) <= 18) {
-    const pad = 6;
-    const lo = Math.min(0, expectedOffset) - pad;
-    const hi = Math.max(0, expectedOffset) + pad;
-    const single = clamp(lo, hi);
-    return single ? [single] : [];
-  }
-  const windows: Array<{ startSec: number; durationSec: number }> = [];
-  const expectedWin = clamp(expectedOffset - 8, expectedOffset + 8);
-  if (expectedWin) windows.push(expectedWin);
-  const zeroWin = clamp(-8, 8);
-  if (zeroWin) windows.push(zeroWin);
-  return windows;
-}
-
-function computeLogRmsEnvelope(buf: Buffer): { values: Float32Array; std: number } | null {
-  const sampleCount = Math.floor(buf.length / 4);
-  const frames = Math.floor(sampleCount / CROSS_ENV_HOP);
-  if (frames < 50) return null;
-  const raw = new Float32Array(frames);
-  let mean = 0;
-  for (let f = 0; f < frames; f++) {
-    const base = f * CROSS_ENV_HOP * 4;
-    let sumSq = 0;
-    for (let i = 0; i < CROSS_ENV_HOP; i++) {
-      const x = buf.readFloatLE(base + i * 4);
-      sumSq += x * x;
-    }
-    const v = Math.log(sumSq / CROSS_ENV_HOP + 1e-8);
-    raw[f] = v;
-    mean += v;
-  }
-  mean /= frames;
-  let varSum = 0;
-  for (let f = 0; f < frames; f++) {
-    const d = raw[f] - mean;
-    raw[f] = d;
-    varSum += d * d;
-  }
-  const std = Math.sqrt(varSum / frames);
-  if (!Number.isFinite(std) || std < CROSS_ENV_MIN_STD) return null;
-  return { values: raw, std };
-}
-
-function correlateEnvelope(
-  videoEnv: { values: Float32Array; std: number },
-  donorEnv: { values: Float32Array; std: number },
-  videoStartSec: number,
-  donorStartSec: number
-): { offsetSec: number; score: number; prominence: number } | null {
-  const nv = videoEnv.values.length;
-  const nd = donorEnv.values.length;
-  const maxShift = nd - nv;
-  if (maxShift < 4) return null;
-  const v = videoEnv.values;
-  const d = donorEnv.values;
-  let vSq = 0;
-  for (let i = 0; i < nv; i++) vSq += v[i] * v[i];
-  const vNorm = Math.sqrt(vSq);
-  if (vNorm <= 0) return null;
-
-  // Prefix sums for O(1) sliding window mean & variance of donor envelope.
-  const pref = new Float64Array(nd + 1);
-  const prefSq = new Float64Array(nd + 1);
-  for (let i = 0; i < nd; i++) {
-    pref[i + 1] = pref[i] + d[i];
-    prefSq[i + 1] = prefSq[i] + d[i] * d[i];
-  }
-
-  const scores = new Float32Array(maxShift + 1);
-  let bestIdx = -1;
-  let bestScore = -Infinity;
-  for (let shift = 0; shift <= maxShift; shift++) {
-    const sumD = pref[shift + nv] - pref[shift];
-    const sumD2 = prefSq[shift + nv] - prefSq[shift];
-    const meanD = sumD / nv;
-    const varD = sumD2 - nv * meanD * meanD;
-    if (varD <= 1e-6) {
-      scores[shift] = -1;
-      continue;
-    }
-    let dot = 0;
-    for (let i = 0; i < nv; i++) dot += v[i] * d[shift + i];
-    // Since v is zero-mean, sum(v[i] * (d[shift+i] - meanD)) === sum(v[i] * d[shift+i]).
-    const corr = dot / (vNorm * Math.sqrt(varD));
-    scores[shift] = corr;
-    if (corr > bestScore) {
-      bestScore = corr;
-      bestIdx = shift;
-    }
-  }
-  if (bestIdx <= 0 || bestIdx >= maxShift || !Number.isFinite(bestScore)) {
+/**
+ * Estimates the release-to-release offset (`donorRefTime = videoRefTime + offsetSec`)
+ * by matching a shared original-language audio track (preferring English) between
+ * Release A (`videoUrl`) and Release B (`audioUrl`). Because both tracks share the
+ * same dialogue and effects waveform, matching is far lighter, faster, and immune
+ * to HDR/crop differences compared with video-to-video correlation.
+ *
+ * Returns null immediately when no shared reference track exists, when correlation
+ * is inconclusive, or when windows disagree (e.g. different cut or PAL/NTSC drift).
+ */
+export async function detectReferenceAudioOffsetSec(
+  options: DetectReferenceAudioOffsetOptions
+): Promise<ReferenceAudioOffsetResult | null> {
+  if (options.signal?.aborted) return null;
+  if (!options.videoUrl || !options.audioUrl || options.videoUrl === options.audioUrl) {
     return null;
   }
-  const left = scores[bestIdx - 1];
-  const right = scores[bestIdx + 1];
-  const denom = left - 2 * bestScore + right;
-  let sub = 0;
-  if (denom < 0 && Number.isFinite(denom)) {
-    sub = Math.max(-0.5, Math.min(0.5, (0.5 * (left - right)) / denom));
-  }
-  let secondBest = -Infinity;
-  for (let i = 0; i <= maxShift; i++) {
-    if (Math.abs(i - bestIdx) <= CROSS_ENV_GUARD_FRAMES) continue;
-    if (scores[i] > secondBest) secondBest = scores[i];
-  }
-  if (!Number.isFinite(secondBest)) secondBest = 0;
-  const offsetSec = donorStartSec + (bestIdx + sub) / CROSS_ENV_FPS - videoStartSec;
-  return {
-    offsetSec,
-    score: bestScore,
-    prominence: bestScore - secondBest,
-  };
-}
-
-function decodeSingleMonoEnvelope(
-  url: string,
-  trackIndex: number,
-  startSec: number,
-  durSec: number,
-  timeoutMs: number,
-  signal: AbortSignal | undefined
-): Promise<Buffer> {
-  const maxBytes = Math.ceil(durSec * CROSS_ENV_SR * 4) + 64 * 1024;
-  return runProcess(
-    'ffmpeg',
-    [
-      '-hide_banner',
-      '-nostdin',
-      '-loglevel',
-      'error',
-      '-ss',
-      startSec.toFixed(3),
-      '-t',
-      durSec.toFixed(3),
-      '-i',
-      url,
-      '-map',
-      `0:a:${trackIndex}`,
-      '-vn',
-      '-sn',
-      '-dn',
-      '-ac',
-      '1',
-      '-ar',
-      String(CROSS_ENV_SR),
-      '-threads',
-      '1',
-      '-f',
-      'f32le',
-      'pipe:1',
-    ],
-    timeoutMs,
-    signal,
-    maxBytes
-  );
-}
-
-/**
- * Decode video and donor tracks in two parallel single-input ffmpeg processes
- * so remote CDN HTTP transfers overlap instead of serializing inside one mux loop.
- */
-function decodeCrossAudioEnvelopePair(
-  videoUrl: string,
-  videoTrackIndex: number,
-  videoStartSec: number,
-  videoDurSec: number,
-  audioUrl: string,
-  donorTrackIndex: number,
-  donorStartSec: number,
-  donorDurSec: number,
-  timeoutMs: number,
-  signal: AbortSignal | undefined
-): Promise<[Buffer, Buffer]> {
-  return Promise.all([
-    decodeSingleMonoEnvelope(
-      videoUrl,
-      videoTrackIndex,
-      videoStartSec,
-      videoDurSec,
-      timeoutMs,
-      signal
-    ),
-    decodeSingleMonoEnvelope(
-      audioUrl,
-      donorTrackIndex,
-      donorStartSec,
-      donorDurSec,
-      timeoutMs,
-      signal
-    ),
-  ]);
-}
-
-/**
- * Fast audio-only timeline alignment between the 4K video and a dual-audio donor
- * that shares an original-language track (e.g. English vs English). Decodes
- * 8 kHz mono envelopes (`-vn`, zero HEVC video decode) across early & late
- * checkpoints over a wide offset window, solving cases where the audio donor
- * is itself 4K HEVC or has an HDR/crop mismatch that slows or defeats visual sync.
- */
-export async function detectCrossFileAudioOffsetSec(
-  options: DetectCrossFileAudioOffsetOptions
-): Promise<CrossFileAudioOffsetResult | null> {
-  if (options.signal?.aborted) return null;
-  const minDur = Math.min(options.videoDurationSec, options.audioDurationSec);
-  if (!Number.isFinite(minDur) || minDur < 45) return null;
-
   const started = Date.now();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_DUB_SYNC_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REF_AUDIO_SYNC_TIMEOUT_MS;
   const deadline = started + timeoutMs;
   const remainingMs = () => deadline - Date.now();
 
   const [videoProbe, donorProbe] = await Promise.all([
-    probeStreams(options.videoUrl, Math.min(timeoutMs, 5_000), options.signal).catch(
+    probeStreams(options.videoUrl, Math.min(timeoutMs, 4_000), options.signal).catch(
       () => null
     ),
-    probeStreams(options.audioUrl, Math.min(timeoutMs, 5_000), options.signal).catch(
+    probeStreams(options.audioUrl, Math.min(timeoutMs, 4_000), options.signal).catch(
       () => null
     ),
   ]);
-  if (!videoProbe || !donorProbe || options.signal?.aborted) return null;
-  const matched = pickMatchingAudioTracks(
+  if (options.signal?.aborted) return null;
+  if (!videoProbe || !donorProbe) {
+    logger.info(
+      {
+        reason: 'probe_failed',
+        videoProbeOk: Boolean(videoProbe),
+        donorProbeOk: Boolean(donorProbe),
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
+
+  const target = donorProbe.streams.find(
+    (s) => s.relativeAudioIndex === options.audioTrackIndex
+  );
+  if (!target) {
+    logger.info(
+      {
+        reason: 'target_track_missing',
+        audioTrackIndex: options.audioTrackIndex,
+        donorStreamCount: donorProbe.streams.length,
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
+
+  const shared = pickSharedReferenceStreams(
     videoProbe.streams,
     donorProbe.streams,
-    options.audioTrackIndex
+    target
   );
-  if (!matched) return null;
+  let donorRef = shared?.donorRef;
+  let videoRef = shared?.videoRef;
+  let referenceLanguage = shared?.language ?? '';
+  let isCrossLanguage = false;
 
-  const expectedOffset = options.audioDurationSec - options.videoDurationSec;
-  const clipSec = Math.min(CROSS_ENV_CLIP_SEC, Math.max(8, minDur * 0.15));
-  const pickPoint = (fraction: number): number => {
-    const margin = Math.min(90, minDur * 0.12);
-    return Math.max(margin, Math.min(minDur - margin - clipSec, minDur * fraction));
-  };
-
-  interface CheckpointMatch {
-    timeSec: number;
-    offsetSec: number;
-    score: number;
-    prominence: number;
-  }
-
-  const measureCheckpoint = async (
-    fraction: number,
-    narrowCenterOffsetSec?: number
-  ): Promise<CheckpointMatch | null> => {
-    if (options.signal?.aborted || remainingMs() < 600) return null;
-    const refTime = pickPoint(fraction);
-    const windows =
-      narrowCenterOffsetSec !== undefined
-        ? (() => {
-            const pad = 2.5;
-            const startSec = Math.max(0, refTime + narrowCenterOffsetSec - pad);
-            const endSec = Math.min(
-              options.audioDurationSec,
-              refTime + narrowCenterOffsetSec + pad + clipSec + 0.5
-            );
-            const durationSec = endSec - startSec;
-            return durationSec >= clipSec + 1.5 ? [{ startSec, durationSec }] : [];
-          })()
-        : buildCrossAudioSearchWindows(
-            refTime,
-            expectedOffset,
-            options.audioDurationSec,
-            clipSec
-          );
-    if (windows.length === 0) return null;
-
-    let best: CheckpointMatch | null = null;
-    for (const win of windows) {
-      const left = remainingMs();
-      if (options.signal?.aborted || left < 500) break;
-      try {
-        const [vBuf, dBuf] = await decodeCrossAudioEnvelopePair(
-          options.videoUrl,
-          matched.videoTrack.relativeAudioIndex,
-          refTime,
-          clipSec,
-          options.audioUrl,
-          matched.donorTrack.relativeAudioIndex,
-          win.startSec,
-          win.durationSec,
-          Math.min(left, CROSS_ENV_WINDOW_TIMEOUT_MS),
-          options.signal
-        );
-        const vEnv = computeLogRmsEnvelope(vBuf);
-        const dEnv = computeLogRmsEnvelope(dBuf);
-        if (!vEnv || !dEnv) continue;
-        const corr = correlateEnvelope(vEnv, dEnv, refTime, win.startSec);
-        if (!corr) continue;
-        if (!best || corr.score > best.score) {
-          best = {
-            timeSec: refTime,
-            offsetSec: corr.offsetSec,
-            score: corr.score,
-            prominence: corr.prominence,
-          };
-        }
-        if (corr.score >= 0.85 && corr.prominence >= 0.25) {
-          break;
-        }
-      } catch {
-        // Transient read/seek timeout on one window; continue to next if any.
-      }
+  if (!shared && options.allowCrossLanguageFallback) {
+    const targetLang = normaliseLanguage(target.language);
+    const fallbackVideoRef = pickVideoReferenceStream(
+      videoProbe.streams,
+      targetLang
+    );
+    if (fallbackVideoRef) {
+      donorRef = target;
+      videoRef = fallbackVideoRef;
+      referenceLanguage =
+        normaliseLanguage(fallbackVideoRef.language) ||
+        fallbackVideoRef.language ||
+        'und';
+      isCrossLanguage = true;
     }
-    return best &&
-      best.score >= CROSS_ENV_MIN_SCORE &&
-      best.prominence >= CROSS_ENV_MIN_PROMINENCE
-      ? best
-      : null;
-  };
-
-  // Stage 1: wide search at early checkpoint (22%, falling back to 45% if silent/weak).
-  let early = await measureCheckpoint(0.22);
-  if (!early && !options.signal?.aborted && remainingMs() > 1500) {
-    early = await measureCheckpoint(0.45);
   }
-  if (!early || options.signal?.aborted) return null;
 
-  // Stage 2: fast narrow verification at late checkpoint (75%) centered on `early.offsetSec`.
-  // Falls back to a second late point (82%) if 75% lands on silence, or wide search if drifted.
-  let late = await measureCheckpoint(0.75, early.offsetSec);
-  if (!late && !options.signal?.aborted && remainingMs() > 1500) {
-    late = await measureCheckpoint(0.82, early.offsetSec);
-  }
-  if (!late && !options.signal?.aborted && remainingMs() > 2000) {
-    late = await measureCheckpoint(0.75);
-  }
-  if (!late || options.signal?.aborted) return null;
-
-  const valid: CheckpointMatch[] = [early, late];
-
-  valid.sort((a, b) => a.timeSec - b.timeSec);
-  const first = valid[0];
-  const last = valid[valid.length - 1];
-  if (last.timeSec - first.timeSec < Math.min(8, minDur * 0.18)) return null;
-
-  const spread = Math.abs(last.offsetSec - first.offsetSec);
-  const meanConf =
-    Math.round(((first.score + last.score) / 2) * 1000) / 1000;
-  const elapsedMs = Date.now() - started;
-
-  if (
-    spread > CROSS_ENV_CUT_CONFLICT_SEC &&
-    first.score >= 0.75 &&
-    last.score >= 0.75 &&
-    first.prominence >= 0.2 &&
-    last.prominence >= 0.2
-  ) {
-    logger.warn(
+  if (!donorRef || !videoRef) {
+    logger.info(
       {
-        earlyOffsetSec: Math.round(first.offsetSec * 1000) / 1000,
-        lateOffsetSec: Math.round(last.offsetSec * 1000) / 1000,
-        earlyScore: Math.round(first.score * 1000) / 1000,
-        lateScore: Math.round(last.score * 1000) / 1000,
-        language: matched.language,
+        reason: 'no_shared_reference',
+        targetTrackIndex: options.audioTrackIndex,
+        targetLanguage: target.language,
+        videoLanguages: videoProbe.streams.map((s) => s.language ?? 'und'),
+        donorLanguages: donorProbe.streams.map((s) => s.language ?? 'und'),
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
+
+  const video = donorProbe.videoStartTime;
+  const containerStartDeltaSec =
+    video !== undefined && target.startTime !== undefined
+      ? Math.round((target.startTime - video) * 1000) / 1000
+      : undefined;
+
+  const usableDuration = Math.min(
+    options.videoDurationSec > 0 ? options.videoDurationSec : Infinity,
+    options.audioDurationSec > 0 ? options.audioDurationSec : Infinity,
+    videoProbe.durationSec !== undefined && videoProbe.durationSec > 0
+      ? videoProbe.durationSec
+      : Infinity,
+    donorProbe.durationSec !== undefined && donorProbe.durationSec > 0
+      ? donorProbe.durationSec
+      : Infinity
+  );
+  const windowSec = options.windowSec ?? REF_AUDIO_WINDOW_SEC;
+  const maxLagSec = options.maxLagSec ?? REF_AUDIO_MAX_LAG_SEC;
+  if (
+    !Number.isFinite(usableDuration) ||
+    usableDuration < Math.max(36, windowSec * 2)
+  ) {
+    logger.info(
+      {
+        reason: 'duration_too_short',
+        usableDuration,
+        elapsedMs: Date.now() - started,
+      },
+      'A/V reference-audio auto-sync skipped'
+    );
+    return null;
+  }
+
+  const maxStart = Math.max(0, usableDuration - windowSec - 0.5);
+  const expectedOffset = options.audioDurationSec - options.videoDurationSec;
+  const centers =
+    Math.abs(expectedOffset) <= 2.0 ? [expectedOffset / 2] : [expectedOffset, 0];
+
+  const allCandidates: DubSyncWindowResult[] = [];
+  const failedWindows: Array<{
+    startSec: number;
+    elapsedMs: number;
+    reason: string;
+  }> = [];
+  let bestAggregated: AggregatedResult | null = null;
+
+  for (const center of centers) {
+    if (remainingMs() <= 500 || options.signal?.aborted) break;
+    const windows: WindowCandidates[] = [];
+    const runRound = async (starts: number[]): Promise<void> => {
+      let cursor = 0;
+      const worker = async () => {
+        for (;;) {
+          const index = cursor++;
+          if (index >= starts.length) return;
+          const left = remainingMs();
+          if (left <= 250 || options.signal?.aborted) return;
+          const windowStartedAt = Date.now();
+          try {
+            const result = await analyzeWindow(
+              options.audioUrl,
+              donorRef.relativeAudioIndex,
+              videoRef.relativeAudioIndex,
+              starts[index],
+              windowSec,
+              Math.min(left, 9_500),
+              options.signal,
+              { referenceUrl: options.videoUrl, initialOffsetSec: center },
+              maxLagSec,
+              !isCrossLanguage,
+              isCrossLanguage
+            );
+            if (result.candidates.length > 0) windows.push(result);
+            else {
+              failedWindows.push({
+                startSec: starts[index],
+                elapsedMs: Date.now() - windowStartedAt,
+                reason: 'no_candidates',
+              });
+            }
+          } catch (error) {
+            failedWindows.push({
+              startSec: starts[index],
+              elapsedMs: Date.now() - windowStartedAt,
+              reason:
+                error instanceof Error
+                  ? error.message.slice(0, 80)
+                  : 'window_failed',
+            });
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(WINDOW_CONCURRENCY, starts.length) }, () =>
+          worker()
+        )
+      );
+    };
+
+    await runRound(INITIAL_WINDOW_FRACTIONS.map((f) => maxStart * f));
+    let aggregated = aggregateResults(windows, Infinity);
+    if (!aggregated && remainingMs() > 700 && !options.signal?.aborted) {
+      await runRound(EXTRA_WINDOW_FRACTIONS.map((f) => maxStart * f));
+      aggregated = aggregateResults(windows, Infinity);
+    }
+    allCandidates.push(...windows.flatMap((w) => w.candidates));
+    if (
+      aggregated &&
+      hasStrictReferenceAudioConsensus({
+        ...aggregated,
+        agreeingWindows: aggregated.agreeing,
+      }) &&
+      !hasConflictingRefWindow(windows, aggregated.offsetSec)
+    ) {
+      bestAggregated = aggregated;
+      break;
+    }
+  }
+
+  if (options.signal?.aborted) return null;
+  const elapsedMs = Date.now() - started;
+  const failedLog =
+    failedWindows.length > 0
+      ? {
+          failedWindows: failedWindows.map((f) => ({
+            startSec: Math.round(f.startSec * 10) / 10,
+            elapsedMs: f.elapsedMs,
+            reason: f.reason,
+          })),
+        }
+      : {};
+  if (!bestAggregated) {
+    logger.info(
+      {
+        referenceLanguage,
+        videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+        donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+        ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
+        containerStartDeltaSec,
+        windows: allCandidates.map(compactWindow),
+        ...failedLog,
         elapsedMs,
       },
-      'A/V cross-file audio sync detected mid-stream cut or progressive drift'
+      isCrossLanguage
+        ? 'A/V cross-language audio auto-sync inconclusive'
+        : 'A/V reference-audio auto-sync inconclusive'
     );
-    return {
-      offsetSec: 0,
-      confidence: meanConf,
-      elapsedMs,
-      matchedReferenceTrack: matched.matchedReferenceTrack,
-      incompatibleCut: true,
-      videoTrackIndex: matched.videoTrack.relativeAudioIndex,
-      donorTrackIndex: matched.donorTrack.relativeAudioIndex,
-      language: matched.language,
-    };
+    return null;
   }
 
-  if (spread > CROSS_ENV_MAX_AGREE_SPREAD_SEC) return null;
-
-  const avgOffset = (first.offsetSec + last.offsetSec) / 2;
-  const rounded = Math.round(avgOffset * 1000) / 1000;
-  const applied = Math.abs(rounded) < CROSS_ENV_MIN_APPLY_SEC ? 0 : rounded;
   logger.info(
     {
-      offsetSec: applied,
-      rawOffsetSec: rounded,
-      confidence: meanConf,
-      spreadSec: Math.round(spread * 1000) / 1000,
-      language: matched.language,
-      videoTrackIndex: matched.videoTrack.relativeAudioIndex,
-      donorTrackIndex: matched.donorTrack.relativeAudioIndex,
-      matchedReferenceTrack: matched.matchedReferenceTrack,
-      checkpoints: valid.map((c) => ({
-        timeSec: Math.round(c.timeSec * 10) / 10,
-        offsetSec: Math.round(c.offsetSec * 1000) / 1000,
-        score: Math.round(c.score * 1000) / 1000,
-        prominence: Math.round(c.prominence * 1000) / 1000,
-      })),
+      offsetSec: bestAggregated.offsetSec,
+      confidence: bestAggregated.confidence,
+      agreeingWindows: bestAggregated.agreeing,
+      spreadSec: bestAggregated.spreadSec,
+      referenceLanguage,
+      videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+      donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+      ...(isCrossLanguage ? { crossLanguage: true, targetLanguage: target.language } : {}),
+      containerStartDeltaSec,
+      windows: allCandidates.map(compactWindow),
+      ...failedLog,
       elapsedMs,
     },
-    'A/V cross-file audio sync offset detected'
+    isCrossLanguage
+      ? 'A/V cross-language audio auto-sync detected'
+      : 'A/V reference-audio auto-sync detected'
   );
   return {
-    offsetSec: applied,
-    confidence: meanConf,
+    offsetSec: bestAggregated.offsetSec,
+    confidence: bestAggregated.confidence,
     elapsedMs,
-    matchedReferenceTrack: matched.matchedReferenceTrack,
-    videoTrackIndex: matched.videoTrack.relativeAudioIndex,
-    donorTrackIndex: matched.donorTrack.relativeAudioIndex,
-    language: matched.language,
+    windows: allCandidates,
+    agreeingWindows: bestAggregated.agreeing,
+    spreadSec: bestAggregated.spreadSec,
+    videoReferenceTrackIndex: videoRef.relativeAudioIndex,
+    donorReferenceTrackIndex: donorRef.relativeAudioIndex,
+    referenceLanguage,
+    ...(containerStartDeltaSec !== undefined ? { containerStartDeltaSec } : {}),
+    ...(isCrossLanguage ? { crossLanguage: true } : {}),
   };
 }
 
@@ -1693,4 +1663,7 @@ export const _audioSyncTestConstants = {
   MIN_AGREEING_WINDOWS,
   MAX_CLUSTER_SPREAD_SEC,
   CROSS_FILE_SYNC_MIN_CONFIDENCE,
+  REF_AUDIO_WINDOW_SEC,
+  REF_AUDIO_MAX_LAG_SEC,
+  REF_AUDIO_MIN_CONFIDENCE,
 };

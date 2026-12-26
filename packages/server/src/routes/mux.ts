@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import {
+  aiomuxClientOnly,
+  config as appConfig,
   createLogger,
   deferSlowVideoOrigin,
   extractHlsVideoIndex,
@@ -42,6 +44,17 @@ import { createReadStream } from 'node:fs';
 import { basename, join } from 'node:path';
 
 const router: Router = Router();
+
+router.use((_req, res, next) => {
+  if (aiomuxClientOnly() && !appConfig.userLimits.trusted.uuids?.trim()) {
+    res.status(403).json({
+      error:
+        'Server-side HLS muxing is disabled on this instance. Use Direct (Client) mode.',
+    });
+    return;
+  }
+  next();
+});
 
 const logger = createLogger('mux');
 

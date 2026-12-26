@@ -46,9 +46,10 @@ import {
 } from './hls-video-index.js';
 import { detectAvOffsetSec } from './av-sync.js';
 import {
-  detectCrossFileAudioOffsetSec,
   detectDubOffsetSec,
+  detectReferenceAudioOffsetSec,
   hasStrictCrossFileConsensus,
+  hasStrictReferenceAudioConsensus,
 } from './audio-sync.js';
 import type { MuxAudioTranscode, MuxSecondaryAudio } from './index.js';
 import { maxSyncGapSec } from './sync-limits.js';
@@ -311,8 +312,6 @@ interface SessionContext {
   dir: string;
   videoUrl: string;
   audioUrl: string;
-  /** True when the session's video and audio originate from the exact same input URL. */
-  isSameInputFile: boolean;
   audioTrackIndex: number;
   videoHeaders: Record<string, string>;
   audioHeaders: Record<string, string>;
@@ -404,7 +403,7 @@ function clampPrefetchAhead(value: unknown): number {
     : 1;
 }
 
-/** Core accepts 1..600 so tests can use short horizons. */
+/** Core accepts 1..3600 so tests can use short horizons and LAN servers can prefetch deeply. */
 function clampBackgroundSeconds(value: unknown): number {
   return isFiniteNumber(value)
     ? Math.min(3600, Math.max(1, Math.trunc(value)))
@@ -2847,6 +2846,7 @@ class HlsSessionImpl implements HlsSession {
       if (
         this.ctx.audioUrl &&
         !audioStartsLater &&
+        (this.segments[index]?.start ?? 0) >= 30 &&
         index < this.segments.length - 1 &&
         !(await tsHasAudioPackets(produced))
       ) {
@@ -3470,24 +3470,22 @@ async function prepareContent(
       );
     } else if (
       ctx.audioDurationSec !== undefined &&
-      !ctx.isSameInputFile &&
       (() => {
         const tempoRatio =
           ctx.audioTranscode?.tempoRatio &&
           Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
             ? ctx.audioTranscode.tempoRatio
             : 1;
-        if (tempoRatio !== 1) return true;
         const gap = Math.abs(meta.duration - ctx.audioDurationSec);
-        if (gap > 1.0 && gap <= maxSyncGapSec(meta.duration)) return true;
-        // Also run fast audio-only sync when two distinct files have similar
-        // total duration (<= 1s gap) to catch hidden intro/outro shifts where
-        // opposite logo/credit differences cancel out in total runtime.
-        return (
-          !ctx.hlsVideoSegments &&
+        const fullSyncEligible =
+          tempoRatio !== 1 || (gap > 1.0 && gap <= maxSyncGapSec(meta.duration));
+        const smallGapRefAudioOnly =
+          !fullSyncEligible &&
           gap <= 1.0 &&
-          Math.min(meta.duration, ctx.audioDurationSec) >= 45
-        );
+          !ctx.hlsVideoSegments &&
+          meta.duration >= 22 &&
+          ctx.audioDurationSec >= 22;
+        return fullSyncEligible || smallGapRefAudioOnly;
       })()
     ) {
       const tempoRatio =
@@ -3495,13 +3493,17 @@ async function prepareContent(
         Math.abs(ctx.audioTranscode.tempoRatio - 1) > 0.0005
           ? ctx.audioTranscode.tempoRatio
           : 1;
-      const audioOnlySync =
-        tempoRatio === 1 &&
-        Math.abs(meta.duration - ctx.audioDurationSec) <= 1.0;
+      const gap = Math.abs(meta.duration - ctx.audioDurationSec);
+      const fullSyncEligible =
+        tempoRatio !== 1 || (gap > 1.0 && gap <= maxSyncGapSec(meta.duration));
+      const smallGapRefAudioOnly = !fullSyncEligible;
       const videoDurationSec = meta.duration;
       const audioDurationSec = ctx.audioDurationSec;
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
-      const runVideoDetection = (signal: AbortSignal) =>
+      const runVideoDetection = (
+        signal: AbortSignal,
+        timeoutMs = detectionLimitMs
+      ) =>
         detectAvOffsetSec({
           video:
             ctx.hlsVideoSegments && ctx.hlsVideoProxy
@@ -3519,7 +3521,7 @@ async function prepareContent(
           audioUrl: ctx.audioUrl,
           audioDurationSec,
           ...(tempoRatio !== 1 ? { audioTempoRatio: tempoRatio } : {}),
-          timeoutMs: detectionLimitMs,
+          timeoutMs,
           signal,
           reportMismatch: ctx.requireSyncConfirm,
         }).catch(() => null);
@@ -3570,79 +3572,73 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
-        const dubPromise = runDubDetection(dubSignal);
-
-        // Try fast audio-only same-language envelope sync FIRST (0% HEVC CPU, ~8s on Pixel 5).
-        // Avoids starving CPU/CDN with 4K HEVC visual decoding on dual-audio donors (e.g. 4K MULTi);
-        // returns null immediately when donor has no matching-language track or duration < 45s.
+        // Fast path: match a shared original-language reference track (e.g. English <-> English)
+        // before decoding video frames or opening dub-sync connections so it gets full bandwidth.
         if (!ctx.hlsVideoSegments && tempoRatio === 1) {
-          const crossAudio = await detectCrossFileAudioOffsetSec({
+          const refAudio = await detectReferenceAudioOffsetSec({
             videoUrl: videoLoopback,
-            videoDurationSec: meta!.duration,
             audioUrl: ctx.audioUrl,
-            audioDurationSec,
             audioTrackIndex: ctx.audioTrackIndex,
-            timeoutMs: Math.min(detectionLimitMs, 16_000),
+            videoDurationSec: meta!.duration,
+            audioDurationSec,
+            allowCrossLanguageFallback: !smallGapRefAudioOnly,
+            ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
+            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 11_000),
             signal,
           }).catch(() => null);
-          if (crossAudio && !signal.aborted) {
-            if (crossAudio.incompatibleCut) {
-              dubController.abort();
+          if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
+            if (refAudio.crossLanguage) {
               return {
-                offsetSec: 0,
-                confidence: crossAudio.confidence,
-                incompatibleCut: true,
-                videoOffsetSec: 0,
+                offsetSec: refAudio.offsetSec,
+                confidence: refAudio.confidence,
+                dubOffsetSec: refAudio.offsetSec,
+                dubVerified: true,
+                dubConfidence: refAudio.confidence,
               };
             }
-            if (!crossAudio.matchedReferenceTrack) {
-              dubController.abort();
-            }
-            const dub = crossAudio.matchedReferenceTrack ? await dubPromise : null;
+            const remainingForDub =
+              detectionLimitMs - (Date.now() - detectionStartedAt);
+            const dub =
+              remainingForDub > 2_500 && !signal.aborted
+                ? await detectDubOffsetSec({
+                    audioUrl: ctx.audioUrl,
+                    audioTrackIndex: ctx.audioTrackIndex,
+                    durationSec: audioDurationSec,
+                    timeoutMs: Math.min(remainingForDub, 3_000),
+                    signal: dubSignal,
+                  }).catch(() => null)
+                : null;
             const dubOffsetSec = dub
               ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
               : 0;
+            const rawTotal =
+              Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
             const total =
-              Math.round((crossAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+              smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
             return {
               offsetSec: total,
-              confidence: crossAudio.confidence,
-              videoOffsetSec: crossAudio.offsetSec,
+              confidence: refAudio.confidence,
+              videoOffsetSec: refAudio.offsetSec,
               ...(dub
                 ? {
                     dubOffsetSec,
                     dubVerified: true,
                     dubConfidence: dub.confidence,
                   }
-                : { dubVerified: !crossAudio.matchedReferenceTrack }),
+                : { dubVerified: false }),
             };
           }
+          if (smallGapRefAudioOnly) {
+            return null;
+          }
         }
-
-        // For matching-duration external pairs (<= 1s gap), never run heavy visual
-        // frame decoding; apply any significant internal dub offset or confirm 0s.
-        if (audioOnlySync) {
-          const dub = await dubPromise;
-          if (signal.aborted) return null;
-          const dubOffsetSec =
-            dub && Math.abs(dub.offsetSec) >= 0.15
-              ? Math.round(dub.offsetSec * 1000) / 1000
-              : 0;
-          return {
-            offsetSec: dubOffsetSec,
-            confidence: dub?.confidence ?? 0,
-            videoOffsetSec: 0,
-            ...(dub
-              ? {
-                  dubOffsetSec: Math.round(dub.offsetSec * 1000) / 1000,
-                  dubVerified: true,
-                  dubConfidence: dub.confidence,
-                }
-              : { dubVerified: false }),
-          };
-        }
-
-        const videoPromise = runVideoDetection(signal).then((video) => {
+        const dubPromise = runDubDetection(dubSignal);
+        const videoTimeoutMs = Math.max(
+          1,
+          detectionLimitMs - (Date.now() - detectionStartedAt)
+        );
+        const videoPromise = runVideoDetection(signal, videoTimeoutMs).then(
+          (video) => {
           // combineDetection discards dub whenever video is null/incompatible;
           // abort dub immediately so first-play startup does not wait for it.
           if (!video || video.incompatibleCut || video.mismatch) {
@@ -3652,62 +3648,47 @@ async function prepareContent(
         });
         const [video, dub] = await Promise.all([videoPromise, dubPromise]);
         const combined = combineDetection(video, dub);
-        // Only short-circuit immediately on a confirmed offset or a confirmed
-        // incompatibleCut (early vs late checkpoints disagreed). When visual
-        // frame sync merely reported a low-correlation mismatch (common on
-        // 4K DV/HDR10 vs 1080p SDR animation), let cross-file audio sync try
-        // before rejecting the donor.
-        if (combined && !combined.mismatch) return combined;
-        // Scoped cross-file audio-sync fallback when visual frame sync was
-        // inconclusive or reported an HDR/SDR frame mismatch.
+        if (combined) return combined;
+        // Scoped cross-file audio-sync fallback: only when visual frame sync
+        // returned inconclusive (null, never mismatch/incompatibleCut) and
+        // direct loopback video is available.
         const remainingMs =
           detectionLimitMs - (Date.now() - detectionStartedAt);
-        const crossBudgetMs = Math.max(remainingMs, 10_000);
         if (
-          tempoRatio === 1 &&
-          (!video || video.mismatch) &&
-          !video?.incompatibleCut &&
+          !video &&
           !ctx.hlsVideoSegments &&
           canAttemptCrossFileSync(
             meta!.duration,
             audioDurationSec,
-            crossBudgetMs,
+            remainingMs,
             signal.aborted
           )
         ) {
-          const durationDelta = audioDurationSec - meta!.duration;
-          const initialOffsets =
-            Math.abs(durationDelta) > 0.5 ? [0, durationDelta] : [durationDelta];
-          for (const initOff of initialOffsets) {
-            if (signal.aborted) break;
-            const cross = await detectDubOffsetSec({
-              audioUrl: ctx.audioUrl,
-              audioTrackIndex: ctx.audioTrackIndex,
-              referenceUrl: videoLoopback,
-              forceCrossFile: true,
-              durationSec: Math.min(meta!.duration, audioDurationSec),
-              initialOffsetSec: initOff,
-              timeoutMs: Math.min(crossBudgetMs, DUB_SYNC_TIMEOUT_MS),
-              signal,
-            }).catch(() => null);
-            if (
-              !signal.aborted &&
-              cross &&
-              cross.crossFile &&
-              hasStrictCrossFileConsensus(cross)
-            ) {
-              const offset = Math.round(cross.offsetSec * 1000) / 1000;
-              return {
-                offsetSec: offset,
-                confidence: cross.confidence,
-                dubOffsetSec: offset,
-                dubVerified: true,
-                dubConfidence: cross.confidence,
-              };
-            }
+          const cross = await detectDubOffsetSec({
+            audioUrl: ctx.audioUrl,
+            audioTrackIndex: ctx.audioTrackIndex,
+            referenceUrl: videoLoopback,
+            durationSec: Math.min(meta!.duration, audioDurationSec),
+            initialOffsetSec: audioDurationSec - meta!.duration,
+            timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
+            signal,
+          }).catch(() => null);
+          if (
+            !signal.aborted &&
+            cross &&
+            cross.crossFile &&
+            hasStrictCrossFileConsensus(cross)
+          ) {
+            const offset = Math.round(cross.offsetSec * 1000) / 1000;
+            return {
+              offsetSec: offset,
+              confidence: cross.confidence,
+              dubOffsetSec: offset,
+              dubVerified: true,
+              dubConfidence: cross.confidence,
+            };
           }
         }
-        if (combined) return combined;
         return null;
       };
       // The short critical wait may probe right away; when it does not settle in
@@ -3972,7 +3953,6 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     dir,
     videoUrl: '',
     audioUrl: '',
-    isSameInputFile: options.videoUrl === options.audioUrl,
     audioTrackIndex: options.audioTrackIndex ?? 0,
     videoHeaders,
     audioHeaders,
