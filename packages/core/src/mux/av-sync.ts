@@ -53,6 +53,14 @@ export interface DetectAvOffsetOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   /**
+   * Optional wall-clock deadline (epoch ms) for the optional late-checkpoint
+   * verification pass. When set, Pass 3 finishes (or fails-open with the
+   * confirmed early offset) before this timestamp so a slow 4K remux late
+   * check never causes the caller's first-play wait timer to abort an
+   * already-confirmed offset.
+   */
+  lateCheckDeadlineMs?: number;
+  /**
    * Report a positive frame mismatch (valid frames compared, correlation below
    * threshold) as `{ mismatch: true }` instead of `null`. Timeouts, extraction
    * errors and blank frames remain `null` (inconclusive).
@@ -234,6 +242,7 @@ async function extractVideoRefFrames(
         '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
         '-allowed_extensions', 'ALL',
         '-i', video.proxy.windowUrl(seg.index, endIdx),
+        '-map', '0:v:0',
         '-an', '-sn', '-dn',
         '-vf', vf,
         '-frames:v', String(needFrames),
@@ -254,6 +263,7 @@ async function extractVideoRefFrames(
       ...FAST_DECODE_ARGS,
       '-ss', targetSec.toFixed(3),
       '-i', video.url,
+      '-map', '0:v:0',
       '-an', '-sn', '-dn',
       '-vf', vf,
       '-frames:v', String(needFrames),
@@ -287,6 +297,7 @@ async function extractAudioCandidateFrames(
       '-ss', rawStart.toFixed(3),
       '-t', rawDur.toFixed(3),
       '-i', audioUrl,
+      '-map', '0:v:0',
       '-an', '-sn', '-dn',
       '-vf', `fps=${tempoRatio !== 1 ? sampleFps.toFixed(6) : fps},${ASPECT_CROP_SCALE}`,
       '-f', 'rawvideo',
@@ -316,7 +327,8 @@ function buildCoarseWindows(
   };
   // When duration diff is small (e.g. -3.5s logo), one compact window covers both 0 and expectedOffset.
   if (Math.abs(expectedOffset) <= 14) {
-    const pad = Math.min(8, Math.max(4, audioDur * 0.2));
+    const padCap = Math.abs(expectedOffset) <= 6 ? 5 : 8;
+    const pad = Math.min(padCap, Math.max(4, audioDur * 0.2));
     const lo = Math.min(0, expectedOffset) - pad;
     const hi = Math.max(0, expectedOffset) + pad;
     const single = clampWindow(lo, hi);
@@ -512,10 +524,16 @@ export async function detectAvOffsetSec(
       Math.min(videoDur, audioDur - finalOffset) - PAIR_GAP_SEC - 2.5;
     const rawLateTarget = pickProbeTime(videoDur, audioDur, 0.75);
     const lateTargetSec = Math.min(rawLateTarget, maxSafeVideoTime);
+    const lateDeadline =
+      options.lateCheckDeadlineMs !== undefined &&
+      Number.isFinite(options.lateCheckDeadlineMs)
+        ? Math.min(deadline, options.lateCheckDeadlineMs)
+        : deadline;
+    const lateRemainingMs = () => Math.max(250, lateDeadline - Date.now());
     if (
       minDur >= 18 &&
       lateTargetSec - refResult.refTimeSec >= Math.min(8, minDur * 0.25) &&
-      Date.now() < deadline - 800 &&
+      Date.now() < lateDeadline - 800 &&
       !options.signal?.aborted
     ) {
       const lateRefEstimate =
@@ -543,7 +561,7 @@ export async function detectAvOffsetSec(
             extractVideoRefFrames(
               options.video,
               lateTargetSec,
-              remainingMs(),
+              lateRemainingMs(),
               lateSignal
             ),
             extractAudioCandidateFrames(
@@ -551,7 +569,7 @@ export async function detectAvOffsetSec(
               lateStart,
               lateDur,
               FINE_FPS,
-              remainingMs(),
+              lateRemainingMs(),
               lateSignal,
               tempoRatio
             ),

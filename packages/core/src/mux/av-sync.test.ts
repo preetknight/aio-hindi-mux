@@ -1053,4 +1053,23 @@ describe('A/V auto-sync and exact HLS audio seek', () => {
     });
     assert.equal(cutResult?.incompatibleCut, true);
   });
+
+  it('respects lateCheckDeadlineMs by returning the confirmed early offset instead of letting Pass 3 exceed first-play wait', async (t) => {
+    if (!HAVE_FFMPEG) {
+      t.skip('ffmpeg/ffprobe not available');
+      return;
+    }
+    const result = await detectAvOffsetSec({
+      video: { type: 'url', url: `${baseUrl}/video-long.mp4`, durationSec: 24 },
+      audioUrl: `${baseUrl}/donor.mp4`,
+      audioDurationSec: 20,
+      timeoutMs: 12_000,
+      lateCheckDeadlineMs: Date.now() - 1,
+    });
+    assert.ok(result, 'expected confirmed early offset when late check deadline has passed');
+    assert.ok(
+      Math.abs(result.offsetSec + 4.0) <= 0.2,
+      `expected ~-4.0s offset, got ${result.offsetSec}`
+    );
+  });
 });

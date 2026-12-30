@@ -212,6 +212,7 @@ interface StreamInfo {
   relativeAudioIndex: number;
   codec?: string;
   language?: string;
+  title?: string;
   channels?: number;
   bitrate?: number;
   startTime?: number;
@@ -443,6 +444,15 @@ function isOriginalCandidate(
   return true;
 }
 
+function titleOriginalityScore(title: string | undefined): number {
+  if (!title) return 0;
+  if (/\b(?:orig(?:inal)?)\b|оригинал/i.test(title)) return 100;
+  if (/\b(?:dub(?:bed|laj|lado)?)\b|дубляж|многоголос|одноголос|закадр/i.test(title)) {
+    return -40;
+  }
+  return 0;
+}
+
 function pickVideoReferenceStream(
   streams: StreamInfo[],
   targetLanguage: string
@@ -455,6 +465,7 @@ function pickVideoReferenceStream(
       const lang = normaliseLanguage(stream.language);
       let value = 0;
       if (stream.original) value += 100;
+      value += titleOriginalityScore(stream.title);
       if (targetLanguage !== 'eng' && lang === 'eng') value += 50;
       if (lang && lang !== targetLanguage) value += 20;
       if (stream.default) value += 5;
@@ -479,6 +490,7 @@ function pickReferenceStream(
       const lang = normaliseLanguage(stream.language);
       let value = 0;
       if (stream.original) value += 100;
+      value += titleOriginalityScore(stream.title);
       if (targetLanguage !== 'eng' && lang === 'eng') value += 50;
       if (lang && lang !== targetLanguage) value += 20;
       if (stream.default) value += 5;
@@ -527,6 +539,7 @@ async function probeStreams(
       relativeAudioIndex: relativeAudioIndex++,
       codec: stream.codec_name,
       language: stream.tags?.language,
+      title: stream.tags?.title,
       channels: stream.channels,
       bitrate: stream.bit_rate ? Number(stream.bit_rate) : undefined,
       startTime: parseStartTime(stream.start_time),

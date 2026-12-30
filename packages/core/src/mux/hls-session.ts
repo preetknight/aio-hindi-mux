@@ -3502,7 +3502,8 @@ async function prepareContent(
       const detectionLimitMs = Math.min(ctx.readTimeoutMs, ctx.autoSyncTimeoutMs);
       const runVideoDetection = (
         signal: AbortSignal,
-        timeoutMs = detectionLimitMs
+        timeoutMs = detectionLimitMs,
+        lateCheckDeadlineMs?: number
       ) =>
         detectAvOffsetSec({
           video:
@@ -3522,6 +3523,7 @@ async function prepareContent(
           audioDurationSec,
           ...(tempoRatio !== 1 ? { audioTempoRatio: tempoRatio } : {}),
           timeoutMs,
+          ...(lateCheckDeadlineMs !== undefined ? { lateCheckDeadlineMs } : {}),
           signal,
           reportMismatch: ctx.requireSyncConfirm,
         }).catch(() => null);
@@ -3568,12 +3570,17 @@ async function prepareContent(
             : { dubVerified: false }),
         };
       };
-      const runDetection = async (signal: AbortSignal) => {
+      const runDetection = async (
+        signal: AbortSignal,
+        criticalWaitDeadlineMs?: number
+      ) => {
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
         // Fast path: match a shared original-language reference track (e.g. English <-> English)
         // before decoding video frames or opening dub-sync connections so it gets full bandwidth.
+        // Cross-language audio fallback is deferred until after visual sync returns null so a
+        // single-track donor paired with a high-bitrate 4K remux never burns 11s starving av-sync.
         if (!ctx.hlsVideoSegments && tempoRatio === 1) {
           const refAudio = await detectReferenceAudioOffsetSec({
             videoUrl: videoLoopback,
@@ -3581,9 +3588,9 @@ async function prepareContent(
             audioTrackIndex: ctx.audioTrackIndex,
             videoDurationSec: meta!.duration,
             audioDurationSec,
-            allowCrossLanguageFallback: !smallGapRefAudioOnly,
+            allowCrossLanguageFallback: false,
             ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
-            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 11_000),
+            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 9_000),
             signal,
           }).catch(() => null);
           if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
@@ -3637,8 +3644,15 @@ async function prepareContent(
           1,
           detectionLimitMs - (Date.now() - detectionStartedAt)
         );
-        const videoPromise = runVideoDetection(signal, videoTimeoutMs).then(
-          (video) => {
+        const lateCheckDeadlineMs =
+          criticalWaitDeadlineMs !== undefined && !ctx.requireSyncConfirm
+            ? criticalWaitDeadlineMs - 1_200
+            : undefined;
+        const videoPromise = runVideoDetection(
+          signal,
+          videoTimeoutMs,
+          lateCheckDeadlineMs
+        ).then((video) => {
           // combineDetection discards dub whenever video is null/incompatible;
           // abort dub immediately so first-play startup does not wait for it.
           if (!video || video.incompatibleCut || video.mismatch) {
@@ -3651,8 +3665,42 @@ async function prepareContent(
         if (combined) return combined;
         // Scoped cross-file audio-sync fallback: only when visual frame sync
         // returned inconclusive (null, never mismatch/incompatibleCut) and
-        // direct loopback video is available.
+        // direct loopback video is available (e.g., audio-only donors).
         const remainingMs =
+          detectionLimitMs - (Date.now() - detectionStartedAt);
+        if (
+          !video &&
+          !ctx.hlsVideoSegments &&
+          tempoRatio === 1 &&
+          remainingMs > 2_000 &&
+          !signal.aborted
+        ) {
+          const crossRef = await detectReferenceAudioOffsetSec({
+            videoUrl: videoLoopback,
+            audioUrl: ctx.audioUrl,
+            audioTrackIndex: ctx.audioTrackIndex,
+            videoDurationSec: meta!.duration,
+            audioDurationSec,
+            allowCrossLanguageFallback: true,
+            timeoutMs: Math.min(remainingMs, 11_000),
+            signal,
+          }).catch(() => null);
+          if (
+            !signal.aborted &&
+            crossRef &&
+            hasStrictReferenceAudioConsensus(crossRef)
+          ) {
+            const offset = Math.round(crossRef.offsetSec * 1000) / 1000;
+            return {
+              offsetSec: offset,
+              confidence: crossRef.confidence,
+              dubOffsetSec: offset,
+              dubVerified: true,
+              dubConfidence: crossRef.confidence,
+            };
+          }
+        }
+        const crossFileRemainingMs =
           detectionLimitMs - (Date.now() - detectionStartedAt);
         if (
           !video &&
@@ -3660,7 +3708,7 @@ async function prepareContent(
           canAttemptCrossFileSync(
             meta!.duration,
             audioDurationSec,
-            remainingMs,
+            crossFileRemainingMs,
             signal.aborted
           )
         ) {
@@ -3670,7 +3718,7 @@ async function prepareContent(
             referenceUrl: videoLoopback,
             durationSec: Math.min(meta!.duration, audioDurationSec),
             initialOffsetSec: audioDurationSec - meta!.duration,
-            timeoutMs: Math.min(remainingMs, DUB_SYNC_TIMEOUT_MS),
+            timeoutMs: Math.min(crossFileRemainingMs, DUB_SYNC_TIMEOUT_MS),
             signal,
           }).catch(() => null);
           if (
@@ -3695,8 +3743,13 @@ async function prepareContent(
       // time the probe is cancelled and re-run only after the first segment is
       // served, so two cold ffmpegs never fight over the VM during first play.
       const criticalSync = new AbortController();
+      const criticalWaitDeadlineMs =
+        ctx.autoSyncWaitMs >= 8_000
+          ? Date.now() + ctx.autoSyncWaitMs
+          : undefined;
       const detectedPromise = runDetection(
-        combineAbortSignals(ctx.lifetime.signal, criticalSync.signal)
+        combineAbortSignals(ctx.lifetime.signal, criticalSync.signal),
+        criticalWaitDeadlineMs
       );
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
@@ -3941,7 +3994,7 @@ export async function createHlsSession(options: HlsSessionOptions): Promise<HlsS
     Number.isFinite(options.autoSyncTimeoutMs) &&
     options.autoSyncTimeoutMs > 0
       ? options.autoSyncTimeoutMs
-      : AUTO_SYNC_TIMEOUT_MS;
+      : Math.max(AUTO_SYNC_TIMEOUT_MS, autoSyncWaitMs + 4_000);
   let releaseFirstSegment!: () => void;
   const firstSegment = new Promise<void>((resolve) => {
     releaseFirstSegment = resolve;
