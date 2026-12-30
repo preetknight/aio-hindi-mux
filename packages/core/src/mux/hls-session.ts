@@ -3577,68 +3577,81 @@ async function prepareContent(
         const detectionStartedAt = Date.now();
         const dubController = new AbortController();
         const dubSignal = combineAbortSignals(signal, dubController.signal);
-        // Fast path: match a shared original-language reference track (e.g. English <-> English)
-        // before decoding video frames or opening dub-sync connections so it gets full bandwidth.
-        // Cross-language audio fallback is deferred until after visual sync returns null so a
-        // single-track donor paired with a high-bitrate 4K remux never burns 11s starving av-sync.
-        if (!ctx.hlsVideoSegments && tempoRatio === 1) {
-          const refAudio = await detectReferenceAudioOffsetSec({
-            videoUrl: videoLoopback,
-            audioUrl: ctx.audioUrl,
-            audioTrackIndex: ctx.audioTrackIndex,
-            videoDurationSec: meta!.duration,
-            audioDurationSec,
-            allowCrossLanguageFallback: false,
-            ...(smallGapRefAudioOnly ? { windowSec: 6, maxLagSec: 1.5 } : {}),
-            timeoutMs: Math.min(detectionLimitMs, smallGapRefAudioOnly ? 12_000 : 9_000),
-            signal,
-          }).catch(() => null);
-          if (refAudio && hasStrictReferenceAudioConsensus(refAudio)) {
-            if (refAudio.crossLanguage) {
-              return {
-                offsetSec: refAudio.offsetSec,
-                confidence: refAudio.confidence,
-                dubOffsetSec: refAudio.offsetSec,
-                dubVerified: true,
-                dubConfidence: refAudio.confidence,
-              };
-            }
-            const remainingForDub =
-              detectionLimitMs - (Date.now() - detectionStartedAt);
-            const dub =
-              remainingForDub > 2_500 && !signal.aborted
-                ? await detectDubOffsetSec({
-                    audioUrl: ctx.audioUrl,
-                    audioTrackIndex: ctx.audioTrackIndex,
-                    durationSec: audioDurationSec,
-                    timeoutMs: Math.min(remainingForDub, 3_000),
-                    signal: dubSignal,
-                  }).catch(() => null)
-                : null;
-            const dubOffsetSec = dub
-              ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
-              : 0;
-            const rawTotal =
-              Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
-            const total =
-              smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
-            return {
-              offsetSec: total,
-              confidence: refAudio.confidence,
-              videoOffsetSec: refAudio.offsetSec,
-              ...(dub
-                ? {
-                    dubOffsetSec,
-                    dubVerified: true,
-                    dubConfidence: dub.confidence,
-                  }
-                : { dubVerified: false }),
-            };
-          }
-          if (smallGapRefAudioOnly) {
+        const resolveRefAudioResult = async (
+          refAudio: Awaited<ReturnType<typeof detectReferenceAudioOffsetSec>>
+        ): Promise<CombinedSyncDetection | null> => {
+          if (!refAudio || !hasStrictReferenceAudioConsensus(refAudio)) {
             return null;
           }
+          if (refAudio.crossLanguage) {
+            return {
+              offsetSec: refAudio.offsetSec,
+              confidence: refAudio.confidence,
+              dubOffsetSec: refAudio.offsetSec,
+              dubVerified: true,
+              dubConfidence: refAudio.confidence,
+            };
+          }
+          const remainingForDub =
+            detectionLimitMs - (Date.now() - detectionStartedAt);
+          const dub =
+            remainingForDub > 2_500 && !signal.aborted
+              ? await detectDubOffsetSec({
+                  audioUrl: ctx.audioUrl,
+                  audioTrackIndex: ctx.audioTrackIndex,
+                  durationSec: audioDurationSec,
+                  timeoutMs: Math.min(remainingForDub, 4_000),
+                  signal: dubSignal,
+                }).catch(() => null)
+              : null;
+          const dubOffsetSec = dub
+            ? Math.round((dub.offsetSec / tempoRatio) * 1000) / 1000
+            : 0;
+          const rawTotal =
+            Math.round((refAudio.offsetSec + dubOffsetSec) * 1000) / 1000;
+          const total =
+            smallGapRefAudioOnly && Math.abs(rawTotal) < 0.08 ? 0 : rawTotal;
+          return {
+            offsetSec: total,
+            confidence: refAudio.confidence,
+            videoOffsetSec: refAudio.offsetSec,
+            ...(dub
+              ? {
+                  dubOffsetSec,
+                  dubVerified: true,
+                  dubConfidence: dub.confidence,
+                }
+              : { dubVerified: false }),
+          };
+        };
+
+        // Small-gap pairs (<= 1s) do not run visual frame sync; use shared
+        // reference-audio matching with compact 5s windows so high-bitrate 4K
+        // BDRemuxes still finish 3/3 agreeing windows inside the wait budget.
+        if (smallGapRefAudioOnly) {
+          if (!ctx.hlsVideoSegments && tempoRatio === 1) {
+            const refAudio = await detectReferenceAudioOffsetSec({
+              videoUrl: videoLoopback,
+              audioUrl: ctx.audioUrl,
+              audioTrackIndex: ctx.audioTrackIndex,
+              videoDurationSec: meta!.duration,
+              audioDurationSec,
+              allowCrossLanguageFallback: false,
+              windowSec: 5,
+              maxLagSec: 1.5,
+              timeoutMs: Math.min(detectionLimitMs, 16_000),
+              signal,
+            }).catch(() => null);
+            return resolveRefAudioResult(refAudio);
+          }
+          return null;
         }
+
+        // For full-sync pairs (gap > 1s or PAL/NTSC tempo), run visual frame
+        // sync + internal dub sync FIRST with the full budget. Running
+        // cross-file reference-audio first burns 9-12s timing out on 4K
+        // BDRemuxes and TV episodes with recap/credits differences > 2.5s,
+        // starving visual sync past the first-play wait.
         const dubPromise = runDubDetection(dubSignal);
         const videoTimeoutMs = Math.max(
           1,
@@ -3675,7 +3688,7 @@ async function prepareContent(
           remainingMs > 2_000 &&
           !signal.aborted
         ) {
-          const crossRef = await detectReferenceAudioOffsetSec({
+          const fallbackRef = await detectReferenceAudioOffsetSec({
             videoUrl: videoLoopback,
             audioUrl: ctx.audioUrl,
             audioTrackIndex: ctx.audioTrackIndex,
@@ -3685,19 +3698,9 @@ async function prepareContent(
             timeoutMs: Math.min(remainingMs, 11_000),
             signal,
           }).catch(() => null);
-          if (
-            !signal.aborted &&
-            crossRef &&
-            hasStrictReferenceAudioConsensus(crossRef)
-          ) {
-            const offset = Math.round(crossRef.offsetSec * 1000) / 1000;
-            return {
-              offsetSec: offset,
-              confidence: crossRef.confidence,
-              dubOffsetSec: offset,
-              dubVerified: true,
-              dubConfidence: crossRef.confidence,
-            };
+          const resolvedFallback = await resolveRefAudioResult(fallbackRef);
+          if (!signal.aborted && resolvedFallback) {
+            return resolvedFallback;
           }
         }
         const crossFileRemainingMs =
